@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,6 +23,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -99,7 +105,7 @@ fun OfflineTtsVisualizer(
                             .background(AdfElectricCyan.copy(alpha = 0.2f)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.VolumeUp, contentDescription = null, tint = AdfElectricCyan, modifier = Modifier.size(20.dp))
+                        Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, tint = AdfElectricCyan, modifier = Modifier.size(20.dp))
                     }
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
@@ -116,8 +122,11 @@ fun OfflineTtsVisualizer(
                     }
                 }
 
-                IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", tint = AdfTextSecondary)
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = "Close Offline Read Aloud", tint = AdfTextSecondary)
                 }
             }
 
@@ -133,7 +142,18 @@ fun OfflineTtsVisualizer(
                     .padding(horizontal = 16.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .semantics {
+                            liveRegion = LiveRegionMode.Polite
+                            contentDescription = if (isPlaying) {
+                                "Offline text to speech audio waveform playing at ${currentSpeed}x speed"
+                            } else {
+                                "Offline text to speech audio waveform paused at ${currentSpeed}x speed"
+                            }
+                        }
+                ) {
                     val barCount = 18
                     val gap = 6.dp.toPx()
                     val barWidth = (size.width - (gap * (barCount - 1))) / barCount
@@ -182,7 +202,13 @@ fun OfflineTtsVisualizer(
                                 brush = if (isSelected) Brush.horizontalGradient(listOf(CrimsonPrimary, CrimsonPrimary))
                                 else Brush.horizontalGradient(listOf(AdfBorderSubtle, AdfBorderSubtle))
                             ),
-                            modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .semantics {
+                                    selected = isSelected
+                                    contentDescription = "Speech speed ${speed}x"
+                                }
                         ) {
                             Text(
                                 text = "${speed}x",
@@ -190,7 +216,7 @@ fun OfflineTtsVisualizer(
                                 fontSize = 11.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                                 modifier = Modifier
-                                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                                    .padding(horizontal = 6.dp, vertical = 6.dp)
                                     .testTag("tts_speed_${speed}x")
                             )
                         }

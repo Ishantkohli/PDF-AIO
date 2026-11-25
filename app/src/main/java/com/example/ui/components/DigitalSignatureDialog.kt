@@ -14,12 +14,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -29,6 +31,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -97,6 +102,14 @@ fun DigitalSignatureDialog(
     var customPosY by remember { mutableFloatStateOf(0.80f) }
     var saveToVault by remember { mutableStateOf(true) }
     var selectedSavedSignature by remember { mutableStateOf<SignatureEntity?>(null) }
+
+    // Metadata & rotation (Feature 3)
+    var printedName by remember { mutableStateOf("") }
+    var includeDateStamp by remember { mutableStateOf(false) }
+    var dateStampText by remember {
+        mutableStateOf(java.text.SimpleDateFormat("MMM d, yyyy", java.util.Locale.getDefault()).format(java.util.Date()))
+    }
+    var rotationDegrees by remember { mutableFloatStateOf(0f) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -324,7 +337,10 @@ fun DigitalSignatureDialog(
                                             .padding(16.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            modifier = Modifier.rotate(rotationDegrees)
+                                        ) {
                                             Text(
                                                 text = typedName.ifBlank { "Your Signature" },
                                                 fontSize = 32.sp,
@@ -340,6 +356,7 @@ fun DigitalSignatureDialog(
                                                     modifier = Modifier
                                                         .width(180.dp)
                                                         .height(12.dp)
+                                                        .clearAndSetSemantics {}
                                                 ) {
                                                     val path = Path().apply {
                                                         moveTo(10f, 6f)
@@ -356,16 +373,29 @@ fun DigitalSignatureDialog(
                                                     )
                                                 }
                                             }
+                                            val captionParts = listOfNotNull(
+                                                printedName.trim().takeIf { it.isNotEmpty() },
+                                                dateStampText.trim().takeIf { includeDateStamp && it.isNotEmpty() }
+                                            )
+                                            if (captionParts.isNotEmpty()) {
+                                                Text(
+                                                    text = captionParts.joinToString(" • "),
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = Color(0xFF475569),
+                                                    textAlign = TextAlign.Center
+                                                )
+                                            }
                                         }
 
-                                        // Certified Seal Watermark
+                                        // Electronic Signature Disclosure Badge
                                         Surface(
                                             shape = RoundedCornerShape(4.dp),
                                             color = selectedInkColor.color.copy(alpha = 0.08f),
                                             modifier = Modifier.align(Alignment.BottomEnd)
                                         ) {
                                             Text(
-                                                text = "DIGITALLY VERIFIED",
+                                                text = "ELECTRONIC SIGNATURE (NON-PKI)",
                                                 color = selectedInkColor.color,
                                                 fontSize = 8.sp,
                                                 fontWeight = FontWeight.Bold,
@@ -400,6 +430,9 @@ fun DigitalSignatureDialog(
                                         Canvas(
                                             modifier = Modifier
                                                 .fillMaxSize()
+                                                .semantics {
+                                                    contentDescription = "Signature drawing canvas with ${completedStrokes.size} strokes. Draw signature with finger or stylus."
+                                                }
                                                 .pointerInput(Unit) {
                                                     detectDragGestures(
                                                         onDragStart = { offset ->
@@ -497,7 +530,7 @@ fun DigitalSignatureDialog(
                                         enabled = completedStrokes.isNotEmpty(),
                                         colors = ButtonDefaults.outlinedButtonColors(contentColor = AdfTextSecondary)
                                     ) {
-                                        Icon(Icons.Default.Undo, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null, modifier = Modifier.size(14.dp))
                                         Spacer(modifier = Modifier.width(4.dp))
                                         Text("Undo")
                                     }
@@ -601,7 +634,13 @@ fun DigitalSignatureDialog(
                                                         )
                                                     }
                                                 } else {
-                                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                                    Canvas(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .semantics {
+                                                                contentDescription = "Hand-drawn signature preview for ${sig.title}"
+                                                            }
+                                                    ) {
                                                         try {
                                                             val strokes = JSONArray(sig.pathsJson)
                                                             for (s in 0 until strokes.length()) {
@@ -899,11 +938,104 @@ fun DigitalSignatureDialog(
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Tip: After stamping, you can also drag & resize your signature anywhere on the page.",
+                                text = "Tip: After stamping, you can drag, resize, or rotate your signature on the page.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = AdfTextMuted
                             )
                         }
+                    }
+
+                    // Companion Stamp: Printed Name, Date Stamp & Rotation Angle (Feature 3)
+                    item {
+                        HorizontalDivider(color = AdfBorderSubtle)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Signature Stamp Details & Rotation",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = AdfTextPrimary
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        OutlinedTextField(
+                            value = printedName,
+                            onValueChange = { printedName = it },
+                            label = { Text("Printed Name (Optional)") },
+                            placeholder = { Text("Appears cleanly below signature") },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = AdfSurfaceCard,
+                                unfocusedContainerColor = AdfSurfaceCard,
+                                focusedTextColor = AdfTextPrimary,
+                                unfocusedTextColor = AdfTextPrimary,
+                                focusedBorderColor = AdfElectricCyan,
+                                unfocusedBorderColor = AdfBorderSubtle
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("sig_printed_name_input")
+                        )
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Include Date Stamp",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AdfTextPrimary
+                            )
+                            Switch(
+                                checked = includeDateStamp,
+                                onCheckedChange = { includeDateStamp = it },
+                                modifier = Modifier.testTag("sig_date_stamp_switch"),
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = AdfMidnightBackground,
+                                    checkedTrackColor = AdfElectricCyan
+                                )
+                            )
+                        }
+
+                        if (includeDateStamp) {
+                            OutlinedTextField(
+                                value = dateStampText,
+                                onValueChange = { dateStampText = it },
+                                label = { Text("Date Text") },
+                                singleLine = true,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedContainerColor = AdfSurfaceCard,
+                                    unfocusedContainerColor = AdfSurfaceCard,
+                                    focusedTextColor = AdfTextPrimary,
+                                    unfocusedTextColor = AdfTextPrimary,
+                                    focusedBorderColor = AdfElectricCyan,
+                                    unfocusedBorderColor = AdfBorderSubtle
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Rotation Angle", style = MaterialTheme.typography.labelSmall, color = AdfTextSecondary)
+                            Text("${rotationDegrees.toInt()}°", style = MaterialTheme.typography.labelSmall, color = AdfElectricCyan, fontWeight = FontWeight.Bold)
+                        }
+                        Slider(
+                            value = rotationDegrees,
+                            onValueChange = { rotationDegrees = it },
+                            valueRange = -180f..180f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = AdfElectricCyan,
+                                activeTrackColor = AdfElectricCyan,
+                                inactiveTrackColor = AdfBorderSubtle
+                            ),
+                            modifier = Modifier.testTag("sig_rotation_slider")
+                        )
                     }
 
                     // Save to Vault Checkbox
@@ -952,6 +1084,9 @@ fun DigitalSignatureDialog(
                             val posX = customPosX.coerceIn(0.02f, 0.85f)
                             val posY = customPosY.coerceIn(0.04f, 0.94f)
 
+                            val activeDate = if (includeDateStamp) dateStampText.trim() else ""
+                            val activePrinted = printedName.trim()
+
                             when (mode) {
                                 SignatureMode.TYPE -> {
                                     val name = typedName.ifBlank { "Ishant Kohli" }
@@ -964,7 +1099,10 @@ fun DigitalSignatureDialog(
                                         posX = posX,
                                         posY = posY,
                                         saveToVault = saveToVault,
-                                        vaultTitle = "$name ($selectedStyle)"
+                                        vaultTitle = "$name ($selectedStyle)",
+                                        rotationDegrees = rotationDegrees,
+                                        printedName = activePrinted,
+                                        dateStamp = activeDate
                                     )
                                     onDismiss()
                                 }
@@ -991,7 +1129,10 @@ fun DigitalSignatureDialog(
                                             posX = posX,
                                             posY = posY,
                                             saveToVault = saveToVault,
-                                            vaultTitle = "Drawn Signature"
+                                            vaultTitle = "Drawn Signature",
+                                            rotationDegrees = rotationDegrees,
+                                            printedName = activePrinted,
+                                            dateStamp = activeDate
                                         )
                                         onDismiss()
                                     }
@@ -1019,7 +1160,10 @@ fun DigitalSignatureDialog(
                                             colorHex = resolvedColorHex,
                                             posX = posX,
                                             posY = posY,
-                                            saveToVault = false
+                                            saveToVault = false,
+                                            rotationDegrees = rotationDegrees,
+                                            printedName = activePrinted,
+                                            dateStamp = activeDate
                                         )
                                         onDismiss()
                                     }

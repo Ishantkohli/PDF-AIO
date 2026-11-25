@@ -1,0 +1,142 @@
+name: Notify App Updates via FCM
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  send-fcm-update:
+    name: Broadcast Release to FCM Topic (app_updates)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Extract Release Asset Metadata
+        id: release_meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          RELEASE_NAME: ${{ github.event.release.name }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          HTML_URL: ${{ github.event.release.html_url }}
+          PUBLISHED_AT: ${{ github.event.release.published_at }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG_NAME"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "User-Agent": "PDF-AIO-Release-Bot"
+              }
+          )
+          with urllib.request.urlopen(req) as resp:
+              rel = json.loads(resp.read().decode("utf-8"))
+
+          apk_url = ""
+          apk_name = "pdf_aio_update.apk"
+          apk_size = "0"
+          for asset in rel.get("assets", []):
+              name = asset.get("name", "")
+              if name.lower().endswith(".apk"):
+                  apk_url = asset.get("browser_download_url", "")
+                  apk_name = name
+                  apk_size = str(asset.get("size", 0))
+                  break
+
+          if not apk_url:
+              print("No APK asset attached to release yet; skipping FCM push.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("has_apk=false\n")
+              raise SystemExit(0)
+
+          version_clean = tag.lstrip("vV")
+          title = (rel.get("name") or f"PDF (AIO) v{version_clean}").strip()
+          body = (rel.get("body") or "Tap to download and install the latest PDF (AIO) release.").strip()
+          if len(body) > 900:
+              body = body[:897] + "..."
+
+          payload = {
+              "version_name": version_clean,
+              "release_title": title,
+              "release_notes": body,
+              "download_url": apk_url,
+              "apk_file_name": apk_name,
+              "apk_size": apk_size,
+              "published_at": rel.get("published_at", ""),
+              "html_url": rel.get("html_url", "")
+          }
+          with open("/tmp/release_payload.json", "w") as out:
+              json.dump(payload, out)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("has_apk=true\n")
+          PYEOF
+
+      - name: Authenticate to Google Cloud / Firebase
+        if: steps.release_meta.outputs.has_apk == 'true'
+        id: google_auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/firebase.messaging
+
+      - name: Post High-Priority FCM HTTP v1 Topic Message
+        if: steps.release_meta.outputs.has_apk == 'true'
+        env:
+          ACCESS_TOKEN: ${{ steps.google_auth.outputs.access_token }}
+          SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, urllib.request
+
+          sa = json.loads(os.environ["SERVICE_ACCOUNT_JSON"])
+          project_id = sa["project_id"]
+          with open("/tmp/release_payload.json") as f:
+              meta = json.load(f)
+
+          fcm_message = {
+              "message": {
+                  "topic": "app_updates",
+                  "notification": {
+                      "title": "PDF (AIO) v" + meta["version_name"] + " Update Available",
+                      "body": "Tap to download " + meta["apk_file_name"] + " and install now."
+                  },
+                  "android": {
+                      "priority": "HIGH",
+                      "notification": {
+                          "channel_id": "pdf_aio_app_updates_channel",
+                          "click_action": "ACTION_OPEN_UPDATE_DIALOG"
+                      }
+                  },
+                  "data": {
+                      "type": "app_update",
+                      "version_name": meta["version_name"],
+                      "release_title": meta["release_title"],
+                      "release_notes": meta["release_notes"],
+                      "download_url": meta["download_url"],
+                      "apk_file_name": meta["apk_file_name"],
+                      "apk_size": meta["apk_size"],
+                      "published_at": meta["published_at"],
+                      "html_url": meta["html_url"],
+                      "open_update_dialog": "true"
+                  }
+              }
+          }
+
+          req = urllib.request.Request(
+              f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send",
+              data=json.dumps(fcm_message).encode("utf-8"),
+              headers={
+                  "Authorization": f"Bearer {os.environ['ACCESS_TOKEN']}",
+                  "Content-Type": "application/json; UTF-8"
+              },
+              method="POST"
+          )
+          with urllib.request.urlopen(req) as resp:
+              print("FCM push succeeded:", resp.status, resp.read().decode("utf-8"))
+          PYEOF

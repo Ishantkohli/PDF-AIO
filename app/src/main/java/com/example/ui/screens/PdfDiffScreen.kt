@@ -8,13 +8,17 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -30,6 +34,8 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Difference
 import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -106,6 +112,9 @@ fun PdfDiffScreen(
     var currentComparePage by remember { mutableIntStateOf(0) }
     var activeViewMode by remember { mutableStateOf(DiffViewMode.MYERS_UNIFIED) }
     var activeChangeJumpIdx by remember { mutableIntStateOf(0) }
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var pixelThreshold by remember { mutableIntStateOf(24) }
+    var showExportDialog by remember { mutableStateOf(false) }
 
     var previewBitmapA by remember { mutableStateOf<Bitmap?>(null) }
     var previewBitmapB by remember { mutableStateOf<Bitmap?>(null) }
@@ -241,7 +250,7 @@ fun PdfDiffScreen(
     }
 
     // Render active comparison page bitmaps & pixel diff overlay on demand
-    LaunchedEffect(dataDocA?.cachedPdfFile, dataDocB?.cachedPdfFile, currentComparePage, activeViewMode) {
+    LaunchedEffect(dataDocA?.cachedPdfFile, dataDocB?.cachedPdfFile, currentComparePage, activeViewMode, pixelThreshold) {
         isRenderingVisualDiff = true
         val bmpA = renderSinglePageBitmap(dataDocA?.cachedPdfFile, currentComparePage)
         val bmpB = renderSinglePageBitmap(dataDocB?.cachedPdfFile, currentComparePage)
@@ -249,10 +258,17 @@ fun PdfDiffScreen(
         previewBitmapB = bmpB
         pixelDiffOverlay = if (bmpA != null && bmpB != null) {
             withContext(Dispatchers.Default) {
-                MyersDiff.computePixelDiffBitmap(bmpA, bmpB)
+                MyersDiff.computePixelDiffBitmap(bmpA, bmpB, threshold = pixelThreshold)
             }
         } else null
         isRenderingVisualDiff = false
+    }
+
+    val perPageStats = remember(dataDocA, dataDocB) {
+        val a = dataDocA?.pageLines.orEmpty()
+        val b = dataDocB?.pageLines.orEmpty()
+        if (a.isEmpty() && b.isEmpty()) emptyList()
+        else MyersDiff.computePerPageSummary(a, b)
     }
 
     // Compute Myers Diff for the active page (or full document summary when exporting)
@@ -296,34 +312,58 @@ fun PdfDiffScreen(
         }
     }
 
-    fun exportReport() {
+    fun exportReport(asPdf: Boolean) {
         val docA = dataDocA ?: return
         val docB = dataDocB ?: return
         scope.launch {
-            val reportFile = withContext(Dispatchers.IO) {
-                val fullSummary = MyersDiff.computeLineDiff(docA.allLines, docB.allLines)
-                val markdown = MyersDiff.generateComparisonReport(
-                    nameA = nameDocA,
-                    nameB = nameDocB,
-                    pageCountA = docA.pageCount,
-                    pageCountB = docB.pageCount,
-                    summary = fullSummary,
-                    pixelDiffPercent = pixelDiffOverlay?.second
-                )
-                val stagingDir = File(context.cacheDir, "share_staging").apply { if (!exists()) mkdirs() }
-                val out = File(stagingDir, "PDF_Comparison_Report_${System.currentTimeMillis()}.md")
-                out.writeText(markdown, Charsets.UTF_8)
-                out
+            try {
+                val (reportFile, mimeType) = withContext(Dispatchers.IO) {
+                    val fullSummary = MyersDiff.computeLineDiff(docA.allLines, docB.allLines)
+                    val stagingDir = File(context.cacheDir, "share_staging").apply { if (!exists()) mkdirs() }
+                    if (asPdf) {
+                        val out = File(stagingDir, "PDF_Comparison_Report_${System.currentTimeMillis()}.pdf")
+                        MyersDiff.generateComparisonPdfReport(
+                            outputFile = out,
+                            nameA = nameDocA,
+                            nameB = nameDocB,
+                            pageCountA = docA.pageCount,
+                            pageCountB = docB.pageCount,
+                            perPageStats = perPageStats,
+                            summary = fullSummary,
+                            pixelDiffPercent = pixelDiffOverlay?.second
+                        ).getOrThrow()
+                        out to "application/pdf"
+                    } else {
+                        val markdown = MyersDiff.generateComparisonReport(
+                            nameA = nameDocA,
+                            nameB = nameDocB,
+                            pageCountA = docA.pageCount,
+                            pageCountB = docB.pageCount,
+                            summary = fullSummary,
+                            pixelDiffPercent = pixelDiffOverlay?.second,
+                            perPageStats = perPageStats
+                        )
+                        val out = File(stagingDir, "PDF_Comparison_Report_${System.currentTimeMillis()}.md")
+                        out.writeText(markdown, Charsets.UTF_8)
+                        out to "text/markdown"
+                    }
+                }
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", reportFile)
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = mimeType
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, "PDF Comparison Report: $nameDocA vs $nameDocB")
+                    clipData = ClipData.newUri(context.contentResolver, "Comparison Report", uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "Export Comparison Report"))
+            } catch (e: Exception) {
+                Toast.makeText(
+                    context,
+                    "Unable to export comparison report: ${e.message ?: "Error"}",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", reportFile)
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/markdown"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "PDF Comparison Report: $nameDocA vs $nameDocB")
-                clipData = ClipData.newUri(context.contentResolver, "Comparison Report", uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            context.startActivity(Intent.createChooser(intent, "Export Comparison Report"))
         }
     }
 
@@ -364,7 +404,7 @@ fun PdfDiffScreen(
                 actions = {
                     if (dataDocA != null && dataDocB != null && dataDocA?.error == null && dataDocB?.error == null) {
                         IconButton(
-                            onClick = { exportReport() },
+                            onClick = { showExportDialog = true },
                             modifier = Modifier.testTag("pdf_diff_export_report")
                         ) {
                             Icon(Icons.Default.IosShare, contentDescription = "Export Diff Report", tint = accentColor)
@@ -493,7 +533,7 @@ fun PdfDiffScreen(
                                     }
                                 },
                                 enabled = currentComparePage > 0,
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Previous Page")
                             }
@@ -511,7 +551,7 @@ fun PdfDiffScreen(
                                     }
                                 },
                                 enabled = currentComparePage < maxPageCount - 1,
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next Page")
                             }
@@ -532,7 +572,7 @@ fun PdfDiffScreen(
                                         val targetLineIdx = myersSummary.changePositions[activeChangeJumpIdx]
                                         scope.launch { unifiedListState.animateScrollToItem(targetLineIdx) }
                                     },
-                                    modifier = Modifier.size(30.dp)
+                                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 ) {
                                     Icon(Icons.Default.ArrowUpward, contentDescription = "Prev Change", modifier = Modifier.size(16.dp))
                                 }
@@ -543,11 +583,78 @@ fun PdfDiffScreen(
                                         val targetLineIdx = myersSummary.changePositions[activeChangeJumpIdx]
                                         scope.launch { unifiedListState.animateScrollToItem(targetLineIdx) }
                                     },
-                                    modifier = Modifier.size(30.dp)
+                                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 ) {
                                     Icon(Icons.Default.ArrowDownward, contentDescription = "Next Change", modifier = Modifier.size(16.dp))
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // Cross-Page Changed Pages Jump Strip + Synchronized Zoom Bar
+            val changedPages = remember(perPageStats) { perPageStats.filter { it.hasChanges } }
+            if (changedPages.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .testTag("diff_changed_pages_strip"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(changedPages, key = { it.pageIndex }) { stat ->
+                        val isSelected = currentComparePage == stat.pageIndex
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                currentComparePage = stat.pageIndex
+                                activeChangeJumpIdx = 0
+                            },
+                            label = {
+                                Text(
+                                    text = "P${stat.pageIndex + 1} (-${stat.removedCount}/+${stat.addedCount})",
+                                    fontSize = 10.5.sp
+                                )
+                            },
+                            modifier = Modifier.testTag("diff_jump_page_${stat.pageIndex}")
+                        )
+                    }
+                }
+            }
+
+            if (activeViewMode == DiffViewMode.SIDE_BY_SIDE || activeViewMode == DiffViewMode.PIXEL_VISUAL) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Sync Zoom: ${(zoomScale * 100).toInt()}%",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = themeColorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { zoomScale = (zoomScale - 0.25f).coerceAtLeast(0.75f) },
+                            modifier = Modifier.defaultMinSize(48.dp, 48.dp).testTag("diff_zoom_out")
+                        ) {
+                            Icon(Icons.Default.ZoomOut, contentDescription = "Zoom Out", modifier = Modifier.size(18.dp))
+                        }
+                        TextButton(
+                            onClick = { zoomScale = 1f },
+                            modifier = Modifier.testTag("diff_zoom_reset")
+                        ) {
+                            Text("Reset", fontSize = 11.sp)
+                        }
+                        IconButton(
+                            onClick = { zoomScale = (zoomScale + 0.25f).coerceAtMost(3f) },
+                            modifier = Modifier.defaultMinSize(48.dp, 48.dp).testTag("diff_zoom_in")
+                        ) {
+                            Icon(Icons.Default.ZoomIn, contentDescription = "Zoom In", modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -570,6 +677,7 @@ fun PdfDiffScreen(
                         DiffDocumentPane(
                             modifier = Modifier.weight(1f).fillMaxHeight(),
                             scrollState = scrollStateA,
+                            zoomScale = zoomScale,
                             surfaceColor = surfaceColor,
                             borderColor = Color(0xFFEF4444),
                             headerTitle = "Doc A (${dataDocA?.pageCount ?: 0}p)",
@@ -587,6 +695,7 @@ fun PdfDiffScreen(
                         DiffDocumentPane(
                             modifier = Modifier.weight(1f).fillMaxHeight(),
                             scrollState = scrollStateB,
+                            zoomScale = zoomScale,
                             surfaceColor = surfaceColor,
                             borderColor = Color(0xFF10B981),
                             headerTitle = "Doc B (${dataDocB?.pageCount ?: 0}p)",
@@ -741,14 +850,35 @@ fun PdfDiffScreen(
                                             color = themeColorScheme.onSurface
                                         )
                                     }
-                                    Image(
-                                        bitmap = diffPair.first.asImageBitmap(),
-                                        contentDescription = "Visual pixel diff page ${currentComparePage + 1}",
-                                        contentScale = ContentScale.FillWidth,
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text("Sensitivity:", fontSize = 11.sp, color = themeColorScheme.onSurfaceVariant)
+                                        Slider(
+                                            value = pixelThreshold.toFloat(),
+                                            onValueChange = { pixelThreshold = it.toInt() },
+                                            valueRange = 8f..64f,
+                                            modifier = Modifier.weight(1f).testTag("diff_pixel_threshold_slider")
+                                        )
+                                        Text("$pixelThreshold", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = accentColor)
+                                    }
+                                    Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                    )
+                                            .horizontalScroll(rememberScrollState())
+                                    ) {
+                                        val zoomedWidth = (340f * zoomScale).dp
+                                        Image(
+                                            bitmap = diffPair.first.asImageBitmap(),
+                                            contentDescription = "Visual pixel diff page ${currentComparePage + 1}",
+                                            contentScale = ContentScale.FillWidth,
+                                            modifier = Modifier
+                                                .widthIn(min = zoomedWidth)
+                                                .clip(RoundedCornerShape(10.dp))
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -757,12 +887,56 @@ fun PdfDiffScreen(
             }
         }
     }
+
+    if (showExportDialog) {
+        AlertDialog(
+            onDismissRequest = { showExportDialog = false },
+            containerColor = AcrobatDarkSurfaceElevated,
+            title = { Text("Export Comparison Report", color = AcrobatTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Choose report format for \"$nameDocA\" vs \"$nameDocB\":",
+                    color = AcrobatTextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showExportDialog = false
+                        exportReport(asPdf = true)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AdfElectricCyan, contentColor = AdfMidnightBackground),
+                    modifier = Modifier.testTag("diff_export_pdf")
+                ) {
+                    Text("Export PDF (.pdf)", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            showExportDialog = false
+                            exportReport(asPdf = false)
+                        },
+                        modifier = Modifier.testTag("diff_export_md")
+                    ) {
+                        Text("Markdown (.md)", color = AdfElectricCyan)
+                    }
+                    TextButton(onClick = { showExportDialog = false }) {
+                        Text("Cancel", color = AcrobatTextSecondary)
+                    }
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun DiffDocumentPane(
     modifier: Modifier,
     scrollState: androidx.compose.foundation.ScrollState,
+    zoomScale: Float,
     surfaceColor: Color,
     borderColor: Color,
     headerTitle: String,
@@ -789,6 +963,7 @@ private fun DiffDocumentPane(
                 .fillMaxSize()
                 .padding(10.dp)
                 .verticalScroll(scrollState)
+                .horizontalScroll(rememberScrollState())
         ) {
             when {
                 isLoading -> {
@@ -814,7 +989,10 @@ private fun DiffDocumentPane(
                     )
                 }
                 else -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.width((168f * zoomScale).dp)
+                    ) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = borderColor.copy(alpha = 0.15f),
@@ -844,8 +1022,8 @@ private fun DiffDocumentPane(
                             val isUniqueDiff = otherLinesSet.isNotEmpty() && !otherLinesSet.contains(line)
                             Text(
                                 text = line,
-                                fontSize = 11.5.sp,
-                                lineHeight = 16.sp,
+                                fontSize = (11.5f * zoomScale.coerceIn(0.85f, 1.8f)).sp,
+                                lineHeight = (16f * zoomScale.coerceIn(0.85f, 1.8f)).sp,
                                 fontWeight = if (isUniqueDiff) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (isUniqueDiff) diffHighlightColor else onSurfaceColor,
                                 modifier = Modifier

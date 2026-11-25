@@ -22,7 +22,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Policy
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
 import com.example.data.fps.DisplayRefreshRateManager
@@ -125,12 +127,17 @@ fun CoreSuiteMenuSheet(
 
                         IconButton(
                             onClick = onDismiss,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(AdfSurfaceCard)
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
-                            AdfIcon.Close(size = 18.dp, color = AdfTextSecondary)
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(AdfSurfaceCard),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AdfIcon.Close(size = 18.dp, color = AdfTextSecondary)
+                            }
                         }
                     }
                     Spacer(modifier = Modifier.height(4.dp))
@@ -383,7 +390,7 @@ fun CoreSuiteMenuSheet(
                                         onDismiss()
                                         onOpenUpdateSettings()
                                     },
-                                    modifier = Modifier.size(32.dp)
+                                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Settings,
@@ -410,6 +417,41 @@ fun CoreSuiteMenuSheet(
                         onAction = {
                             onDismiss()
                             onNavigate(AppScreen.LEGAL_CENTER)
+                        }
+                    )
+                }
+
+                // 9. Private Document Vault (Biometric + Hardware AES-256-GCM)
+                item {
+                    CoreSuiteCard(
+                        tag = "private_vault",
+                        accentColor = Color(0xFF10B981),
+                        icon = { Icon(Icons.Default.Lock, contentDescription = "Private Document Vault", tint = Color(0xFF10B981), modifier = Modifier.size(24.dp)) },
+                        title = "9. Private Document Vault",
+                        badge = "AES-256 KEYSTORE",
+                        subtitle = "Hide confidential PDFs behind Biometric/PIN + hardware AES-256-GCM encryption",
+                        actionText = "Open Private Document Vault →",
+                        onAction = {
+                            onDismiss()
+                            onNavigate(AppScreen.PRIVATE_VAULT)
+                        }
+                    )
+                }
+
+                // 10. Security, Permissions & XMP Privacy Scrubber
+                item {
+                    CoreSuiteCard(
+                        tag = "security_studio",
+                        accentColor = Color(0xFFF43F5E),
+                        icon = { Icon(Icons.Default.Security, contentDescription = "PDF Security & Privacy Scrubber", tint = Color(0xFFF43F5E), modifier = Modifier.size(24.dp)) },
+                        title = "10. Security & XMP Scrubber",
+                        badge = "INSPECT & LOCK",
+                        subtitle = "Granular owner/user permissions, security inspector & one-tap Info/XMP metadata scrub",
+                        actionText = "Open Security & Metadata Studio →",
+                        onAction = {
+                            onDismiss()
+                            onOpenToolTab(10)
+                            onNavigate(AppScreen.TOOLS)
                         }
                     )
                 }

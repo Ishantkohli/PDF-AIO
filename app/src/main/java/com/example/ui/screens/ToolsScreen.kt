@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.CallMerge
+import androidx.compose.material.icons.automirrored.filled.LibraryBooks
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -40,15 +41,21 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.content.ClipData
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import coil.compose.AsyncImage
 import com.example.data.local.DocumentEntity
 import com.example.data.pdf.DocumentConverterEngine
 import com.example.data.pdf.PdfExportEngine
 import com.example.data.pdf.PdfMergeItem
 import com.example.ui.AppScreen
+import com.example.ui.ConversionQualityMode
 import com.example.ui.PdfViewModel
+import com.example.ui.components.PageNumberingDialog
 import com.example.ui.theme.*
 import java.io.File
 import java.text.SimpleDateFormat
@@ -188,11 +195,20 @@ fun ToolsScreen(viewModel: PdfViewModel) {
 
 @Composable
 fun ImageToPdfTab(viewModel: PdfViewModel) {
+    val qualityModes by viewModel.conversionQualityModes.collectAsStateWithLifecycle()
+    val hubQualityMode = qualityModes[0] ?: ConversionQualityMode.HIGH_QUALITY
     val selectedImages = remember { mutableStateListOf<Uri>() }
     var pdfTitle by remember { mutableStateOf("Photos_Document") }
     var selectedPageSize by remember { mutableStateOf(DocumentConverterEngine.PdfPageSize.A4) }
     var selectedFitMode by remember { mutableStateOf(DocumentConverterEngine.ImageFitMode.FIT_WITH_MARGINS) }
-    var compressionQuality by remember { mutableIntStateOf(90) }
+    var lastSyncedHubMode by remember { mutableStateOf(hubQualityMode) }
+    var compressionQuality by remember { mutableIntStateOf(if (hubQualityMode == ConversionQualityMode.FAST) 72 else 95) }
+    LaunchedEffect(hubQualityMode) {
+        if (hubQualityMode != lastSyncedHubMode) {
+            lastSyncedHubMode = hubQualityMode
+            compressionQuality = if (hubQualityMode == ConversionQualityMode.FAST) 72 else 95
+        }
+    }
     var isProcessing by remember { mutableStateOf(false) }
 
     // Modern Android Photo Picker (PNG, JPG, WebP, HEIF, etc.)
@@ -403,7 +419,7 @@ fun ImageToPdfTab(viewModel: PdfViewModel) {
                                     val item = selectedImages.removeAt(index)
                                     selectedImages.add(index - 1, item)
                                 },
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             ) {
                                 Icon(Icons.Default.ArrowUpward, contentDescription = "Move Up", tint = AcrobatTextSecondary, modifier = Modifier.size(16.dp))
                             }
@@ -416,7 +432,7 @@ fun ImageToPdfTab(viewModel: PdfViewModel) {
                                     val item = selectedImages.removeAt(index)
                                     selectedImages.add(index + 1, item)
                                 },
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             ) {
                                 Icon(Icons.Default.ArrowDownward, contentDescription = "Move Down", tint = AcrobatTextSecondary, modifier = Modifier.size(16.dp))
                             }
@@ -424,7 +440,7 @@ fun ImageToPdfTab(viewModel: PdfViewModel) {
 
                         IconButton(
                             onClick = { selectedImages.remove(uri) },
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
                             Icon(Icons.Default.Delete, contentDescription = "Remove", tint = CrimsonPrimary, modifier = Modifier.size(18.dp))
                         }
@@ -480,6 +496,7 @@ private fun formatFileSizeString(bytes: Long): String {
 @Composable
 fun MergePdfsTab(viewModel: PdfViewModel, documents: List<DocumentEntity>) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     val pdfMergeQueue = remember { mutableStateListOf<PdfMergeItem>() }
     var mergedTitle by remember {
@@ -495,19 +512,28 @@ fun MergePdfsTab(viewModel: PdfViewModel, documents: List<DocumentEntity>) {
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            uris.forEach { uri ->
-                val fileName = PdfExportEngine.getFileNameFromUri(context, uri)
-                val pageCount = PdfExportEngine.getPdfPageCountFromUri(context, uri)
-                val fileSize = PdfExportEngine.getFileSizeBytesFromUri(context, uri)
-                pdfMergeQueue.add(
-                    PdfMergeItem(
-                        uri = uri,
-                        title = fileName,
-                        pageCount = pageCount,
-                        fileSizeBytes = fileSize,
-                        isFromLibrary = false
-                    )
-                )
+            scope.launch {
+                val picked = withContext(Dispatchers.IO) {
+                    uris.map { uri ->
+                        try {
+                            context.contentResolver.takePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                        } catch (_: Exception) {}
+                        val fileName = PdfExportEngine.getFileNameFromUri(context, uri)
+                        val pageCount = PdfExportEngine.getPdfPageCountFromUri(context, uri)
+                        val fileSize = PdfExportEngine.getFileSizeBytesFromUri(context, uri)
+                        PdfMergeItem(
+                            uri = uri,
+                            title = fileName,
+                            pageCount = pageCount,
+                            fileSizeBytes = fileSize,
+                            isFromLibrary = false
+                        )
+                    }
+                }
+                pdfMergeQueue.addAll(picked)
             }
         }
     }
@@ -651,7 +677,7 @@ fun MergePdfsTab(viewModel: PdfViewModel, documents: List<DocumentEntity>) {
                         .height(46.dp)
                         .testTag("pick_library_pdfs_button")
                 ) {
-                    Icon(imageVector = Icons.Default.LibraryBooks, contentDescription = null, tint = AdfAmber, modifier = Modifier.size(18.dp))
+                    Icon(imageVector = Icons.AutoMirrored.Filled.LibraryBooks, contentDescription = null, tint = AdfAmber, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("App Library", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
@@ -805,7 +831,7 @@ fun MergePdfsTab(viewModel: PdfViewModel, documents: List<DocumentEntity>) {
                                 }
                             },
                             enabled = index > 0,
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ArrowUpward,
@@ -825,7 +851,7 @@ fun MergePdfsTab(viewModel: PdfViewModel, documents: List<DocumentEntity>) {
                                 }
                             },
                             enabled = index < pdfMergeQueue.size - 1,
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ArrowDownward,
@@ -838,7 +864,7 @@ fun MergePdfsTab(viewModel: PdfViewModel, documents: List<DocumentEntity>) {
                         // Remove Button
                         IconButton(
                             onClick = { pdfMergeQueue.removeAt(index) },
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
@@ -905,7 +931,7 @@ fun MergePdfsTab(viewModel: PdfViewModel, documents: List<DocumentEntity>) {
             shape = RoundedCornerShape(16.dp),
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.LibraryBooks, contentDescription = null, tint = AdfAmber)
+                    Icon(Icons.AutoMirrored.Filled.LibraryBooks, contentDescription = null, tint = AdfAmber)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Select PDFs from App Library", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = AcrobatTextPrimary)
                 }
@@ -1048,17 +1074,25 @@ fun MergePdfsTab(viewModel: PdfViewModel, documents: List<DocumentEntity>) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
                         onClick = {
-                            val pdfFile = File(doc.filePath)
-                            val shareUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdfFile)
-                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/pdf"
-                                putExtra(Intent.EXTRA_STREAM, shareUri)
-                                putExtra(Intent.EXTRA_SUBJECT, "${doc.title}.pdf")
-                                putExtra(Intent.EXTRA_TITLE, "${doc.title}.pdf")
-                                clipData = ClipData.newUri(context.contentResolver, "${doc.title}.pdf", shareUri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            try {
+                                val pdfFile = File(doc.filePath)
+                                if (!pdfFile.exists()) {
+                                    Toast.makeText(context, "Merged PDF file not found on disk", Toast.LENGTH_SHORT).show()
+                                    return@OutlinedButton
+                                }
+                                val shareUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdfFile)
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/pdf"
+                                    putExtra(Intent.EXTRA_STREAM, shareUri)
+                                    putExtra(Intent.EXTRA_SUBJECT, "${doc.title}.pdf")
+                                    putExtra(Intent.EXTRA_TITLE, "${doc.title}.pdf")
+                                    clipData = ClipData.newUri(context.contentResolver, "${doc.title}.pdf", shareUri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(intent, "Share Merged PDF"))
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "Unable to share PDF: ${e.message ?: "Error"}", Toast.LENGTH_SHORT).show()
                             }
-                            context.startActivity(Intent.createChooser(intent, "Share Merged PDF"))
                         },
                         shape = RoundedCornerShape(10.dp)
                     ) {
@@ -1096,6 +1130,8 @@ fun OrganizePagesTab(
     }
     val pageRotations = remember(targetDoc) { mutableStateMapOf<Int, Int>() }
     var newTitle by remember(targetDoc) { mutableStateOf("${targetDoc?.title ?: "Doc"}_reorganized") }
+    var overwriteOriginal by remember(targetDoc) { mutableStateOf(false) }
+    var showPageNumberingDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(targetDoc) {
         val doc = targetDoc ?: return@LaunchedEffect
@@ -1124,13 +1160,13 @@ fun OrganizePagesTab(
                         .padding(16.dp)
                 ) {
                     Text(
-                        text = "Organize, Rotate & Delete Pages",
+                        text = "Organize, Rotate & Number Pages",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = AcrobatTextPrimary
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Rotate individual pages 90° or deselect pages you want to delete.",
+                        text = "Rotate individual pages 90°, deselect pages, or stamp lossless vector page numbers.",
                         style = MaterialTheme.typography.bodySmall,
                         color = AcrobatTextSecondary
                     )
@@ -1145,11 +1181,44 @@ fun OrganizePagesTab(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { showPageNumberingDialog = true },
+                            enabled = targetDoc != null,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("tools_add_page_numbers_button")
+                        ) {
+                            Icon(Icons.Default.FormatListNumbered, contentDescription = null, modifier = Modifier.size(16.dp), tint = AdfElectricCyan)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Add Page Numbers", fontSize = 12.sp, color = AdfElectricCyan)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                targetDoc?.let { doc ->
+                                    viewModel.openDocument(doc)
+                                    viewModel.navigateTo(AppScreen.PAGE_MANAGER)
+                                }
+                            },
+                            enabled = targetDoc != null,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("tools_open_organizer_button")
+                        ) {
+                            Icon(Icons.Default.Layers, contentDescription = null, modifier = Modifier.size(16.dp), tint = AcrobatTextPrimary)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Full Organizer", fontSize = 12.sp, color = AcrobatTextPrimary)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
                     OutlinedTextField(
                         value = newTitle,
                         onValueChange = { newTitle = it },
                         label = { Text("Output Title") },
                         singleLine = true,
+                        enabled = !overwriteOriginal,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedContainerColor = AcrobatDarkSurfaceElevated,
                             unfocusedContainerColor = AcrobatDarkSurfaceElevated,
@@ -1159,6 +1228,24 @@ fun OrganizePagesTab(
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Overwrite Original PDF", style = MaterialTheme.typography.bodySmall, color = AcrobatTextPrimary, fontWeight = FontWeight.SemiBold)
+                            Text("Atomically update source file in place", style = MaterialTheme.typography.labelSmall, color = AcrobatTextMuted)
+                        }
+                        Switch(
+                            checked = overwriteOriginal,
+                            onCheckedChange = { overwriteOriginal = it },
+                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = Color(0xFFF59E0B))
+                        )
+                    }
                 }
             }
         }
@@ -1230,7 +1317,7 @@ fun OrganizePagesTab(
                                                 if (checked) includedPages.add(pageIdx) else includedPages.remove(pageIdx)
                                             },
                                             colors = CheckboxDefaults.colors(checkedColor = CrimsonPrimary),
-                                            modifier = Modifier.size(28.dp)
+                                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                         )
                                         Text(
                                             text = "P${pageIdx + 1}",
@@ -1244,7 +1331,7 @@ fun OrganizePagesTab(
                                             val current = pageRotations[pageIdx] ?: 0
                                             pageRotations[pageIdx] = (current + 90) % 360
                                         },
-                                        modifier = Modifier.size(28.dp)
+                                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Filled.RotateRight,
@@ -1268,7 +1355,8 @@ fun OrganizePagesTab(
                             doc = doc,
                             includedIndices = includedPages.toList(),
                             rotations = pageRotations.toMap(),
-                            newTitle = newTitle
+                            newTitle = newTitle,
+                            overwriteOriginal = overwriteOriginal
                         ) {}
                     },
                     enabled = includedPages.isNotEmpty(),
@@ -1279,9 +1367,23 @@ fun OrganizePagesTab(
                 ) {
                     Icon(Icons.Default.Check, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Export Reorganized PDF")
+                    Text(if (overwriteOriginal) "Apply Changes to Original PDF" else "Export Reorganized PDF")
                 }
             }
         }
+    }
+
+    if (showPageNumberingDialog && targetDoc != null) {
+        PageNumberingDialog(
+            totalPages = totalPages.coerceAtLeast(1),
+            onDismiss = { showPageNumberingDialog = false },
+            onApply = { options, overwrite ->
+                viewModel.applyPageNumbering(
+                    doc = targetDoc!!,
+                    options = options,
+                    overwriteOriginal = overwrite
+                )
+            }
+        )
     }
 }

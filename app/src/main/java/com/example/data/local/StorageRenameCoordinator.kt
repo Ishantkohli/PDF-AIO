@@ -67,7 +67,8 @@ object StorageRenameCoordinator {
             .removeSuffix(".pdf")
             .removeSuffix(".PDF")
             .replace(illegalCharRegex, "_")
-            .trim('.', ' ')
+            .replace(Regex("_+"), "_")
+            .trim('.', ' ', '_')
         return stripped.ifBlank { fallback }
     }
 

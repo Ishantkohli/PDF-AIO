@@ -2,21 +2,25 @@ package com.example.ui.components
 
 import android.app.Activity
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -24,11 +28,15 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.fps.DisplayRefreshRateManager
 import com.example.data.fps.FpsMonitor
-import com.example.ui.theme.*
+import com.example.data.fps.JankMetricsTracker
+import com.example.ui.theme.AcrobatTextMuted
+import com.example.ui.theme.AcrobatTextPrimary
+import com.example.ui.theme.AcrobatTextSecondary
+import java.util.Locale
 
 /**
- * Dialog to view and configure High Refresh Rate (60/90/120/144/165 FPS)
- * and toggle real-time FPS telemetry HUD.
+ * Dialog to view and configure Display Refresh Rate (Auto OS Native or 60/90/120/144/165 FPS),
+ * inspect live Choreographer FPS + Jetpack JankStats metrics, and toggle the FPS HUD.
  */
 @Composable
 fun RefreshRateDialog(
@@ -40,9 +48,11 @@ fun RefreshRateDialog(
     val context = LocalContext.current
     val activity = context as? Activity
     val currentRate by DisplayRefreshRateManager.currentRefreshRate.collectAsStateWithLifecycle()
+    val preferredRate by DisplayRefreshRateManager.preferredTargetFps.collectAsStateWithLifecycle()
     val maxRate by DisplayRefreshRateManager.maxHardwareFps.collectAsStateWithLifecycle()
-    val availableModes by DisplayRefreshRateManager.availableModes.collectAsStateWithLifecycle()
     val liveFps by FpsMonitor.fps.collectAsStateWithLifecycle()
+    val jankCount by JankMetricsTracker.jankCount.collectAsStateWithLifecycle()
+    val lastFrameMs by JankMetricsTracker.lastFrameDurationMs.collectAsStateWithLifecycle()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -70,7 +80,7 @@ fun RefreshRateDialog(
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                     )
                     Text(
-                        text = "Hardware Capability: Up to ${maxRate}Hz",
+                        text = "Panel Capability: Up to ${maxRate}Hz",
                         color = Color(0xFF38BDF8),
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -78,37 +88,63 @@ fun RefreshRateDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
                 // Live Telemetry Banner
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = Color(0xFF0F172A),
-                    border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(Color(0xFF1E293B)))
+                    border = CardDefaults.outlinedCardBorder().copy(brush = SolidColor(Color(0xFF1E293B)))
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Column {
-                            Text("Current Display Mode", color = AcrobatTextSecondary, fontSize = 11.sp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("Display Pacing", color = AcrobatTextSecondary, fontSize = 11.sp)
+                                Text(
+                                    text = if (preferredRate == null) "OS Native (${currentRate}Hz)" else "${currentRate} Hz Target",
+                                    color = Color(0xFF10B981),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text("Measured FPS", color = AcrobatTextSecondary, fontSize = 11.sp)
+                                Text(
+                                    text = "$liveFps FPS",
+                                    color = Color(0xFF38BDF8),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = Color(0xFF1E293B))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
                             Text(
-                                text = "${currentRate} Hz Active",
-                                color = Color(0xFF10B981),
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp,
+                                text = String.format(Locale.US, "Frame Time: %.1f ms", lastFrameMs),
+                                color = AcrobatTextMuted,
+                                fontSize = 10.5.sp,
                                 fontFamily = FontFamily.Monospace
                             )
-                        }
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text("Real-Time Telemetry", color = AcrobatTextSecondary, fontSize = 11.sp)
                             Text(
-                                text = "$liveFps FPS",
-                                color = Color(0xFF38BDF8),
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp,
+                                text = "Jank Events: $jankCount",
+                                color = if (jankCount == 0) Color(0xFF10B981) else Color(0xFFFBBF24),
+                                fontSize = 10.5.sp,
                                 fontFamily = FontFamily.Monospace
                             )
                         }
@@ -116,27 +152,73 @@ fun RefreshRateDialog(
                 }
 
                 Text(
-                    text = "Select Preferred Refresh Rate:",
+                    text = "Select Refresh Rate Policy:",
                     style = MaterialTheme.typography.labelMedium,
                     color = AcrobatTextSecondary
                 )
 
-                // Refresh Rate Options (60, 90, 120, 144, 165)
+                val autoSelected = preferredRate == null
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (autoSelected) Color(0xFF0284C7).copy(alpha = 0.25f) else Color(0xFF1E293B),
+                    border = if (autoSelected) CardDefaults.outlinedCardBorder().copy(brush = SolidColor(Color(0xFF00E5FF))) else null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable {
+                            if (activity != null) {
+                                DisplayRefreshRateManager.setAutoNativeRefreshRate(activity)
+                            }
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto (Respect OS Refresh Rate)",
+                                color = if (autoSelected) Color.White else AcrobatTextPrimary,
+                                fontWeight = if (autoSelected) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = "Adaptive 60 / 90 / 120+ Hz frame pacing",
+                                color = Color(0xFF10B981),
+                                fontSize = 10.sp
+                            )
+                        }
+                        if (autoSelected) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = "Active",
+                                tint = Color(0xFF00E5FF),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Explicit Refresh Rate Tiers
                 listOf(
-                    165 to "165 FPS (Extreme Gaming & Esports)",
-                    120 to "120 FPS (Ultra Smooth ProMotion)",
+                    165 to "165 FPS (Extreme Max)",
+                    120 to "120 FPS (Ultra Smooth)",
                     90 to "90 FPS (Smooth Refresh)",
-                    60 to "60 FPS (Standard Battery Saver)"
+                    60 to "60 FPS (Standard)"
                 ).forEach { (fpsTier, label) ->
-                    val isSelected = currentRate == fpsTier
+                    val isSelected = preferredRate == fpsTier
                     val isSupported = fpsTier <= maxRate
 
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = if (isSelected) Color(0xFF0284C7).copy(alpha = 0.25f) else Color(0xFF1E293B),
-                        border = if (isSelected) CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(Color(0xFF00E5FF))) else null,
+                        border = if (isSelected) CardDefaults.outlinedCardBorder().copy(brush = SolidColor(Color(0xFF00E5FF))) else null,
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clickable {
                                 if (activity != null) {
                                     DisplayRefreshRateManager.setTargetRefreshRate(activity, fpsTier)
@@ -150,7 +232,7 @@ fun RefreshRateDialog(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = label,
                                     color = if (isSelected) Color.White else AcrobatTextPrimary,
@@ -158,7 +240,7 @@ fun RefreshRateDialog(
                                     fontSize = 13.sp
                                 )
                                 Text(
-                                    text = if (isSupported) "Supported by device panel" else "Adaptive software sync",
+                                    text = if (isSupported) "Supported by device panel" else "Falls back to panel max (${maxRate}Hz)",
                                     color = if (isSupported) Color(0xFF10B981) else AcrobatTextMuted,
                                     fontSize = 10.sp
                                 )
@@ -183,9 +265,9 @@ fun RefreshRateDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Show Real-Time FPS HUD", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Persistent framerate counter overlay", color = AcrobatTextSecondary, fontSize = 11.sp)
+                        Text("Live framerate & jank telemetry", color = AcrobatTextSecondary, fontSize = 11.sp)
                     }
                     Switch(
                         checked = showFpsHud,
@@ -197,15 +279,17 @@ fun RefreshRateDialog(
                     )
                 }
 
-                // Replay Bootup Showcase (60 FPS Lock)
+                // Replay Bootup Showcase
                 OutlinedButton(
                     onClick = {
                         onDismiss()
                         onReplayBootup()
                     },
-                    border = ButtonDefaults.outlinedButtonBorder(true).copy(brush = androidx.compose.ui.graphics.SolidColor(Color(0xFF38BDF8))),
+                    border = ButtonDefaults.outlinedButtonBorder(true).copy(brush = SolidColor(Color(0xFF38BDF8))),
                     shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.PlayCircle,
@@ -214,7 +298,7 @@ fun RefreshRateDialog(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Replay Bootup Showcase (60 FPS Locked)", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                    Text("Replay Bootup Showcase", color = Color(0xFF38BDF8), fontSize = 12.sp)
                 }
             }
         },
@@ -240,15 +324,13 @@ fun RealTimeFpsHud(
 ) {
     val fps by FpsMonitor.fps.collectAsStateWithLifecycle()
     val refreshRate by DisplayRefreshRateManager.currentRefreshRate.collectAsStateWithLifecycle()
-    val is60FpsLocked by DisplayRefreshRateManager.isLock60FpsActive.collectAsStateWithLifecycle()
+    val preferredRate by DisplayRefreshRateManager.preferredTargetFps.collectAsStateWithLifecycle()
 
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = Color(0xFF080C14).copy(alpha = 0.92f),
         border = CardDefaults.outlinedCardBorder().copy(
-            brush = androidx.compose.ui.graphics.SolidColor(
-                Color(0xFF00E5FF)
-            )
+            brush = SolidColor(Color(0xFF00E5FF))
         ),
         shadowElevation = 8.dp,
         modifier = modifier
@@ -265,7 +347,7 @@ fun RealTimeFpsHud(
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = if (is60FpsLocked && refreshRate == 60) "60 FPS [LOCKED]" else "$fps FPS • ${refreshRate}Hz",
+                text = if (preferredRate == null) "$fps FPS • AUTO (${refreshRate}Hz)" else "$fps FPS • ${refreshRate}Hz",
                 color = Color(0xFF38BDF8),
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,

@@ -38,6 +38,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -107,17 +109,19 @@ fun DocumentScannerScreen(
             ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         )
     }
-    val trackedTempFiles = remember { mutableListOf<File>() }
+    val trackedTempFiles = remember { Collections.synchronizedList(mutableListOf<File>()) }
     val detectedQuadHints = remember { mutableStateMapOf<String, DocumentEdgeDetector.NormalizedQuad>() }
 
     DisposableEffect(Unit) {
         onDispose {
-            trackedTempFiles.forEach { file ->
-                try {
-                    if (file.exists()) file.delete()
-                } catch (_: Exception) {}
+            synchronized(trackedTempFiles) {
+                trackedTempFiles.forEach { file ->
+                    try {
+                        if (file.exists()) file.delete()
+                    } catch (_: Exception) {}
+                }
+                trackedTempFiles.clear()
             }
-            trackedTempFiles.clear()
         }
     }
 
@@ -130,6 +134,17 @@ fun DocumentScannerScreen(
             createNewFile()
             trackedTempFiles.add(this)
         }
+    }
+
+    fun updatePageAt(index: Int, transform: (ScannedPage) -> ScannedPage) {
+        val current = scannedPages.getOrNull(index) ?: return
+        val updated = transform(current)
+        if (current.id != updated.id) {
+            detectedQuadHints.remove(current.id)?.let { hint ->
+                detectedQuadHints[updated.id] = hint
+            }
+        }
+        scannedPages[index] = updated
     }
 
     // Camera Permission Launcher for in-app CameraX viewfinder
@@ -157,7 +172,8 @@ fun DocumentScannerScreen(
                 scannedPages.add(
                     ScannedPage(
                         sourceUri = uri,
-                        filter = ScanFilter.WHITE_GREY,
+                        uncroppedSourceUri = uri,
+                        filter = ScanFilter.ORIGINAL,
                         filterIntensity = 1.0f
                     )
                 )
@@ -240,7 +256,8 @@ fun DocumentScannerScreen(
 
             val page = ScannedPage(
                 sourceUri = Uri.fromFile(sampleFile),
-                filter = ScanFilter.WHITE_GREY,
+                uncroppedSourceUri = Uri.fromFile(sampleFile),
+                filter = ScanFilter.ORIGINAL,
                 filterIntensity = 1.0f
             )
 
@@ -253,12 +270,13 @@ fun DocumentScannerScreen(
     }
 
     val activePage = scannedPages.getOrNull(selectedPageIndex)
-    val activeFilter = activePage?.filter ?: ScanFilter.WHITE_GREY
+    val activeFilter = activePage?.filter ?: ScanFilter.ORIGINAL
     val activeRotation = activePage?.rotationDegrees ?: 0
     val activeIntensity = activePage?.filterIntensity ?: 1.0f
 
     var cachedRawBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var cachedUri by remember { mutableStateOf<Uri?>(null) }
+    val targetPreviewUri = if (isCropOverlayActive) activePage?.uncroppedSourceUri else activePage?.sourceUri
 
     // Asynchronously refresh the high-resolution preview bitmap with in-memory caching
     LaunchedEffect(
@@ -267,18 +285,20 @@ fun DocumentScannerScreen(
         activeRotation,
         activeIntensity,
         isCaptureViewActive,
+        isCropOverlayActive,
         activePage?.id,
+        targetPreviewUri,
         scannedPages.size
     ) {
-        if (!isCaptureViewActive && activePage != null) {
-            val loadedRaw = if (cachedRawBitmap != null && cachedUri == activePage.sourceUri) {
+        if (!isCaptureViewActive && activePage != null && targetPreviewUri != null) {
+            val loadedRaw = if (cachedRawBitmap != null && cachedUri == targetPreviewUri) {
                 cachedRawBitmap
             } else {
                 withContext(Dispatchers.IO) {
-                    DocumentScanProcessor.loadBitmapFromUri(context, activePage.sourceUri)
+                    DocumentScanProcessor.loadBitmapFromUri(context, targetPreviewUri)
                 }?.also {
                     cachedRawBitmap = it
-                    cachedUri = activePage.sourceUri
+                    cachedUri = targetPreviewUri
                 }
             }
 
@@ -303,12 +323,18 @@ fun DocumentScannerScreen(
                 val raw = DocumentScanProcessor.loadBitmapFromUri(context, activePage.sourceUri, maxDimension = 300)
                 if (raw != null) {
                     val thumbs = mutableMapOf<ScanFilter, Bitmap>()
-                    ScanFilter.entries.forEach { filterOption ->
-                        val thumb = DocumentScanProcessor.createFilterPreviewThumbnail(raw, filterOption, targetSize = 100)
-                        thumbs[filterOption] = thumb
-                    }
-                    withContext(Dispatchers.Main) {
-                        filterThumbnailsMap = thumbs
+                    try {
+                        ScanFilter.entries.forEach { filterOption ->
+                            val thumb = DocumentScanProcessor.createFilterPreviewThumbnail(raw, filterOption, targetSize = 100)
+                            thumbs[filterOption] = thumb
+                        }
+                        withContext(Dispatchers.Main) {
+                            filterThumbnailsMap = thumbs
+                        }
+                    } finally {
+                        if (thumbs.values.none { it === raw } && !raw.isRecycled) {
+                            raw.recycle()
+                        }
                     }
                 }
             }
@@ -424,6 +450,7 @@ fun DocumentScannerScreen(
                     onDemoInvoice = { createSampleDocument("invoice") },
                     onImageCaptured = { capturedUri, detectedQuad ->
                         coroutineScope.launch {
+                            var resolvedQuad = detectedQuad
                             val finalUri = if (detectedQuad != null) {
                                 withContext(Dispatchers.IO) {
                                     val raw = DocumentScanProcessor.loadBitmapFromUri(context, capturedUri)
@@ -441,13 +468,14 @@ fun DocumentScannerScreen(
                                 }
                             } else {
                                 // Run deterministic edge detection once on still image if none provided
-                                withContext(Dispatchers.Default) {
+                                withContext(Dispatchers.IO) {
                                     val bmp = DocumentScanProcessor.loadBitmapFromUri(context, capturedUri, 1200)
                                     val q = bmp?.let { b ->
                                         val r = DocumentEdgeDetector.detectFromBitmap(b).quad
                                         if (!b.isRecycled) b.recycle()
                                         r
                                     }
+                                    resolvedQuad = q
                                     if (q != null) {
                                         val fullRaw = DocumentScanProcessor.loadBitmapFromUri(context, capturedUri)
                                         if (fullRaw != null) {
@@ -466,11 +494,12 @@ fun DocumentScannerScreen(
                             }
                             val newPage = ScannedPage(
                                 sourceUri = finalUri,
-                                filter = ScanFilter.WHITE_GREY,
+                                uncroppedSourceUri = capturedUri,
+                                filter = ScanFilter.ORIGINAL,
                                 filterIntensity = 1.0f
                             )
-                            if (detectedQuad != null) {
-                                detectedQuadHints[newPage.id] = detectedQuad
+                            resolvedQuad?.let { hint ->
+                                detectedQuadHints[newPage.id] = hint
                             }
                             scannedPages.add(newPage)
                             selectedPageIndex = scannedPages.size - 1
@@ -540,7 +569,7 @@ fun DocumentScannerScreen(
                                 }
                             },
                             modifier = Modifier
-                                .size(44.dp)
+                                .size(48.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(AdfElectricCyan.copy(alpha = 0.15f))
                                 .border(1.dp, AdfElectricCyan.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
@@ -574,10 +603,13 @@ fun DocumentScannerScreen(
                                 ).show()
                             },
                             modifier = Modifier
-                                .size(44.dp)
+                                .size(48.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (isCropOverlayActive) AdfElectricCyan.copy(alpha = 0.25f) else (if (isLiquidTheme) GlassSurfaceDark else AdfSurfaceCard))
                                 .border(1.dp, if (isCropOverlayActive) AdfElectricCyan else AdfBorderSubtle, RoundedCornerShape(10.dp))
+                                .semantics {
+                                    stateDescription = if (isCropOverlayActive) "Crop overlay active" else "Crop overlay hidden"
+                                }
                                 .testTag("scanner_crop_button")
                         ) {
                             Icon(
@@ -618,32 +650,38 @@ fun DocumentScannerScreen(
                                 // Interactive 4-Corner Perspective Crop Editor Overlay
                                 if (isCropOverlayActive) {
                                     val initialHint = activePage?.let { detectedQuadHints[it.id] }
+                                    val aspect = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
                                     PerspectiveCropOverlay(
                                         initialQuad = initialHint,
+                                        imageAspectRatio = aspect,
                                         onApplyQuadCrop = { quad ->
                                             val pageToCrop = activePage ?: return@PerspectiveCropOverlay
                                             val idx = selectedPageIndex
                                             if (idx !in scannedPages.indices) return@PerspectiveCropOverlay
                                             coroutineScope.launch {
                                                 val croppedUri = withContext(Dispatchers.IO) {
-                                                    val raw = DocumentScanProcessor.loadBitmapFromUri(context, pageToCrop.sourceUri)
+                                                    val raw = DocumentScanProcessor.loadBitmapFromUri(context, pageToCrop.uncroppedSourceUri)
                                                         ?: return@withContext null
                                                     val warped = DocumentScanProcessor.warpPerspectiveQuad(raw, quad)
                                                     if (warped !== raw && !raw.isRecycled) raw.recycle()
                                                     val outFile = File(context.cacheDir, "scan_crop_${System.currentTimeMillis()}.jpg")
                                                     FileOutputStream(outFile).use { out ->
-                                                        warped.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                                                        warped.compress(Bitmap.CompressFormat.JPEG, 94, out)
                                                     }
                                                     warped.recycle()
                                                     trackedTempFiles.add(outFile)
                                                     Uri.fromFile(outFile)
                                                 }
-                                                if (croppedUri != null) {
+                                                if (croppedUri != null && idx in scannedPages.indices) {
                                                     cachedRawBitmap = null
                                                     cachedUri = null
+                                                    val newId = UUID.randomUUID().toString()
+                                                    detectedQuadHints.remove(pageToCrop.id)
+                                                    detectedQuadHints[newId] = quad
                                                     scannedPages[idx] = pageToCrop.copy(
                                                         sourceUri = croppedUri,
-                                                        id = UUID.randomUUID().toString()
+                                                        cropQuad = null,
+                                                        id = newId
                                                     )
                                                     isCropOverlayActive = false
                                                     Toast.makeText(context, "Perspective crop applied", Toast.LENGTH_SHORT).show()
@@ -668,21 +706,25 @@ fun DocumentScannerScreen(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
                             ) {
                                 // Rotate Left (270 degrees clockwise / 90 counter-clockwise)
                                 IconButton(
                                     onClick = {
                                         if (activePage != null && selectedPageIndex in scannedPages.indices) {
                                             val newRot = (activePage.rotationDegrees + 270) % 360
-                                            scannedPages[selectedPageIndex] = activePage.copy(
-                                                rotationDegrees = newRot,
-                                                id = UUID.randomUUID().toString()
-                                            )
+                                            updatePageAt(selectedPageIndex) { page ->
+                                                page.copy(
+                                                    rotationDegrees = newRot,
+                                                    id = UUID.randomUUID().toString()
+                                                )
+                                            }
                                         }
                                     },
-                                    modifier = Modifier.size(36.dp).testTag("rotate_left_button")
+                                    modifier = Modifier.defaultMinSize(48.dp, 48.dp).testTag("rotate_left_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Filled.RotateLeft,
@@ -697,13 +739,15 @@ fun DocumentScannerScreen(
                                     onClick = {
                                         if (activePage != null && selectedPageIndex in scannedPages.indices) {
                                             val newRot = (activePage.rotationDegrees + 90) % 360
-                                            scannedPages[selectedPageIndex] = activePage.copy(
-                                                rotationDegrees = newRot,
-                                                id = UUID.randomUUID().toString()
-                                            )
+                                            updatePageAt(selectedPageIndex) { page ->
+                                                page.copy(
+                                                    rotationDegrees = newRot,
+                                                    id = UUID.randomUUID().toString()
+                                                )
+                                            }
                                         }
                                     },
-                                    modifier = Modifier.size(36.dp).testTag("rotate_right_button")
+                                    modifier = Modifier.defaultMinSize(48.dp, 48.dp).testTag("rotate_right_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Filled.RotateRight,
@@ -728,7 +772,7 @@ fun DocumentScannerScreen(
                                         }
                                     },
                                     enabled = selectedPageIndex > 0,
-                                    modifier = Modifier.size(36.dp).testTag("move_left_button")
+                                    modifier = Modifier.defaultMinSize(48.dp, 48.dp).testTag("move_left_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.ChevronLeft,
@@ -748,7 +792,7 @@ fun DocumentScannerScreen(
                                         }
                                     },
                                     enabled = selectedPageIndex < scannedPages.size - 1,
-                                    modifier = Modifier.size(36.dp).testTag("move_right_button")
+                                    modifier = Modifier.defaultMinSize(48.dp, 48.dp).testTag("move_right_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.ChevronRight,
@@ -767,13 +811,17 @@ fun DocumentScannerScreen(
                                 IconButton(
                                     onClick = {
                                         if (activePage != null) {
-                                            val dup = activePage.copy(id = UUID.randomUUID().toString())
+                                            val dupId = UUID.randomUUID().toString()
+                                            detectedQuadHints[activePage.id]?.let { hint ->
+                                                detectedQuadHints[dupId] = hint
+                                            }
+                                            val dup = activePage.copy(id = dupId)
                                             scannedPages.add(selectedPageIndex + 1, dup)
                                             selectedPageIndex += 1
                                             Toast.makeText(context, "Page duplicated", Toast.LENGTH_SHORT).show()
                                         }
                                     },
-                                    modifier = Modifier.size(36.dp).testTag("duplicate_page_button")
+                                    modifier = Modifier.defaultMinSize(48.dp, 48.dp).testTag("duplicate_page_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.ContentCopy,
@@ -786,8 +834,9 @@ fun DocumentScannerScreen(
                                 // Delete Active Page
                                 IconButton(
                                     onClick = {
-                                        if (scannedPages.isNotEmpty()) {
-                                            scannedPages.removeAt(selectedPageIndex)
+                                        if (scannedPages.isNotEmpty() && selectedPageIndex in scannedPages.indices) {
+                                            val removed = scannedPages.removeAt(selectedPageIndex)
+                                            detectedQuadHints.remove(removed.id)
                                             if (scannedPages.isEmpty()) {
                                                 isCaptureViewActive = true
                                             } else {
@@ -795,7 +844,7 @@ fun DocumentScannerScreen(
                                             }
                                         }
                                     },
-                                    modifier = Modifier.size(36.dp).testTag("scanner_delete_page_button")
+                                    modifier = Modifier.defaultMinSize(48.dp, 48.dp).testTag("scanner_delete_page_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Delete,
@@ -843,11 +892,13 @@ fun DocumentScannerScreen(
                                             val currentF = activePage.filter
                                             val currentI = activePage.filterIntensity
                                             for (i in scannedPages.indices) {
-                                                scannedPages[i] = scannedPages[i].copy(
-                                                    filter = currentF,
-                                                    filterIntensity = currentI,
-                                                    id = UUID.randomUUID().toString()
-                                                )
+                                                updatePageAt(i) { page ->
+                                                    page.copy(
+                                                        filter = currentF,
+                                                        filterIntensity = currentI,
+                                                        id = UUID.randomUUID().toString()
+                                                    )
+                                                }
                                             }
                                             Toast.makeText(context, "Applied ${currentF.label} to all ${scannedPages.size} pages", Toast.LENGTH_SHORT).show()
                                         }
@@ -870,10 +921,12 @@ fun DocumentScannerScreen(
                                 Surface(
                                     onClick = {
                                         if (activePage != null && selectedPageIndex in scannedPages.indices) {
-                                            scannedPages[selectedPageIndex] = activePage.copy(
-                                                filter = filterOption,
-                                                id = UUID.randomUUID().toString()
-                                            )
+                                            updatePageAt(selectedPageIndex) { page ->
+                                                page.copy(
+                                                    filter = filterOption,
+                                                    id = UUID.randomUUID().toString()
+                                                )
+                                            }
                                         }
                                     },
                                     shape = RoundedCornerShape(10.dp),
@@ -968,10 +1021,12 @@ fun DocumentScannerScreen(
                                     value = activeIntensity,
                                     onValueChange = { newInt ->
                                         if (selectedPageIndex in scannedPages.indices) {
-                                            scannedPages[selectedPageIndex] = activePage.copy(
-                                                filterIntensity = newInt,
-                                                id = UUID.randomUUID().toString()
-                                            )
+                                            updatePageAt(selectedPageIndex) { page ->
+                                                page.copy(
+                                                    filterIntensity = newInt,
+                                                    id = UUID.randomUUID().toString()
+                                                )
+                                            }
                                         }
                                     },
                                     valueRange = 0.4f..2.0f,
@@ -1315,17 +1370,21 @@ fun DocumentScannerScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
                         onClick = {
-                            val pdfFile = File(doc.filePath)
-                            val shareUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdfFile)
-                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/pdf"
-                                putExtra(Intent.EXTRA_STREAM, shareUri)
-                                putExtra(Intent.EXTRA_SUBJECT, "${doc.title}.pdf")
-                                putExtra(Intent.EXTRA_TITLE, "${doc.title}.pdf")
-                                clipData = ClipData.newUri(context.contentResolver, "${doc.title}.pdf", shareUri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            try {
+                                val pdfFile = File(doc.filePath)
+                                val shareUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdfFile)
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/pdf"
+                                    putExtra(Intent.EXTRA_STREAM, shareUri)
+                                    putExtra(Intent.EXTRA_SUBJECT, "${doc.title}.pdf")
+                                    putExtra(Intent.EXTRA_TITLE, "${doc.title}.pdf")
+                                    clipData = ClipData.newUri(context.contentResolver, "${doc.title}.pdf", shareUri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(intent, "Share Scanned PDF"))
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "Unable to share PDF: ${e.message ?: "No compatible app found"}", Toast.LENGTH_SHORT).show()
                             }
-                            context.startActivity(Intent.createChooser(intent, "Share Scanned PDF"))
                         },
                         shape = RoundedCornerShape(10.dp)
                     ) {

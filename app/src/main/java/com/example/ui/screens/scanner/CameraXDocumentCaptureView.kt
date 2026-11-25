@@ -1,8 +1,10 @@
 package com.example.ui.screens.scanner
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.widget.Toast
+import androidx.exifinterface.media.ExifInterface
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -24,6 +26,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -40,11 +44,22 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -84,6 +99,8 @@ fun CameraXDocumentCaptureView(
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var imageCaptureUseCase by remember { mutableStateOf<ImageCapture?>(null) }
     var isCapturingNow by remember { mutableStateOf(false) }
+    var previewContainerSize by remember { mutableStateOf(IntSize(1, 1)) }
+    var lastAnalysisSize by remember { mutableStateOf(IntSize(1, 1)) }
 
     val stabilityTracker = remember { DocumentEdgeDetector.QuadStabilityTracker() }
     var quadState by remember {
@@ -98,14 +115,30 @@ fun CameraXDocumentCaptureView(
         )
     }
 
+    var isAudioCueEnabled by remember { mutableStateOf(true) }
+    var wasStableLocked by remember { mutableStateOf(false) }
+    val audioCuePlayer = remember { ScannerAudioCuePlayer() }
+
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) {
         onDispose {
             try {
                 boundCamera?.cameraControl?.enableTorch(false)
             } catch (_: Exception) {}
+            audioCuePlayer.release()
             analysisExecutor.shutdown()
         }
+    }
+
+    // Emit crisp haptic + optional audio alignment cue strictly when edge stability transitions to locked
+    LaunchedEffect(quadState.isStable, isAudioCueEnabled) {
+        if (ScannerAlignmentCueCoordinator.shouldTriggerLockCue(wasStableLocked, quadState.isStable)) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            if (isAudioCueEnabled) {
+                audioCuePlayer.playLockChime()
+            }
+        }
+        wasStableLocked = quadState.isStable
     }
 
     LaunchedEffect(boundCamera, isFlashOn) {
@@ -133,7 +166,19 @@ fun CameraXDocumentCaptureView(
                     isCapturingNow = false
                     haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                     stabilityTracker.reset()
-                    onImageCaptured(Uri.fromFile(outFile), quadHint)
+                    // Convert preview-mapped quad into saved JPEG sensor photo coordinates using EXIF-oriented bounds
+                    val resolvedPhotoQuad = quadHint?.let { pq ->
+                        val photoBounds = readCapturedImageBounds(outFile, lastAnalysisSize)
+                        DocumentEdgeDetector.mapPreviewQuadToSensorPhoto(
+                            previewQuad = pq,
+                            photoWidth = photoBounds.width,
+                            photoHeight = photoBounds.height,
+                            previewWidth = previewContainerSize.width,
+                            previewHeight = previewContainerSize.height,
+                            zoomRatio = 1f
+                        )
+                    }
+                    onImageCaptured(Uri.fromFile(outFile), resolvedPhotoQuad)
                 }
 
                 override fun onError(exception: ImageCaptureException) {
@@ -148,7 +193,16 @@ fun CameraXDocumentCaptureView(
     // Trigger automatic shutter when edge quad locks cleanly
     LaunchedEffect(quadState.shouldAutoCapture, isAutoCaptureEnabled) {
         if (isAutoCaptureEnabled && quadState.shouldAutoCapture && !isCapturingNow) {
-            triggerCapture(quadState.smoothedQuad)
+            val previewMapped = quadState.smoothedQuad?.let {
+                DocumentEdgeDetector.mapAnalysisQuadToPreview(
+                    quad = it,
+                    analysisWidth = lastAnalysisSize.width,
+                    analysisHeight = lastAnalysisSize.height,
+                    previewWidth = previewContainerSize.width,
+                    previewHeight = previewContainerSize.height
+                )
+            }
+            triggerCapture(previewMapped)
         }
     }
 
@@ -167,47 +221,99 @@ fun CameraXDocumentCaptureView(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Top Guidance & Auto-Capture Mode Row
+        // Top Guidance, Audio Cue & Auto-Capture Mode Row
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val guidanceStatusText = if (hasCameraPermission && cameraProviderError == null) {
+                quadState.hintText
+            } else {
+                "Auto edge detection ready"
+            }
+
             Surface(
                 shape = RoundedCornerShape(20.dp),
-                color = if (isLiquidTheme) GlassSurfaceDark else AdfObsidianSurface,
+                color = if (isLiquidTheme) Color(0xD90A1020) else Color(0xEB0D121F),
                 border = CardDefaults.outlinedCardBorder().copy(
                     brush = Brush.horizontalGradient(
                         listOf(
-                            if (quadState.isStable) AdfEmerald else AdfElectricCyan.copy(alpha = 0.6f),
-                            AdfVibrantBlue.copy(alpha = 0.5f)
+                            if (quadState.isStable) AdfEmerald else AdfElectricCyan.copy(alpha = 0.75f),
+                            AdfVibrantBlue.copy(alpha = 0.65f)
                         )
                     )
                 ),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics(mergeDescendants = true) {
+                        liveRegion = LiveRegionMode.Polite
+                        contentDescription = "Scanner alignment status: $guidanceStatusText"
+                    }
+                    .testTag("scanner_alignment_status_banner")
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
+                            .size(9.dp)
                             .clip(CircleShape)
                             .background(if (quadState.isStable) AdfEmerald else AdfElectricCyan)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (hasCameraPermission && cameraProviderError == null) quadState.hintText else "Auto edge detection ready",
-                        color = AdfTextPrimary,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1
+                        text = guidanceStatusText,
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
+                    if (quadState.isStable) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = AdfEmerald.copy(alpha = 0.25f)
+                        ) {
+                            Text(
+                                text = "LOCKED",
+                                color = Color(0xFF6EE7B7),
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.width(8.dp))
+            IconButton(
+                onClick = { isAudioCueEnabled = !isAudioCueEnabled },
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xEB0D121F))
+                    .border(
+                        1.dp,
+                        if (isAudioCueEnabled) AdfElectricCyan.copy(alpha = 0.65f) else AdfBorderGlow,
+                        CircleShape
+                    )
+                    .semantics {
+                        stateDescription = if (isAudioCueEnabled) "Alignment chime enabled" else "Alignment chime muted"
+                    }
+                    .testTag("scanner_audio_cue_toggle")
+            ) {
+                Icon(
+                    imageVector = if (isAudioCueEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                    contentDescription = if (isAudioCueEnabled) "Mute alignment sound" else "Enable alignment sound",
+                    tint = if (isAudioCueEnabled) AdfElectricCyan else AdfTextSecondary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
 
             FilterChip(
                 selected = isAutoCaptureEnabled,
@@ -219,13 +325,20 @@ fun CameraXDocumentCaptureView(
                         modifier = Modifier.size(15.dp)
                     )
                 },
-                label = { Text(if (isAutoCaptureEnabled) "Auto" else "Manual", fontSize = 11.sp) },
+                label = { Text(if (isAutoCaptureEnabled) "Auto" else "Manual", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) },
                 colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = AdfEmerald.copy(alpha = 0.22f),
-                    selectedLabelColor = AdfEmerald,
-                    selectedLeadingIconColor = AdfEmerald
+                    containerColor = Color(0xEB0D121F),
+                    labelColor = AdfTextPrimary,
+                    selectedContainerColor = Color(0xFF064E3B),
+                    selectedLabelColor = Color(0xFFD1FAE5),
+                    selectedLeadingIconColor = Color(0xFF6EE7B7)
                 ),
-                modifier = Modifier.testTag("scanner_auto_capture_toggle")
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .semantics {
+                        stateDescription = if (isAutoCaptureEnabled) "Auto capture active" else "Manual capture active"
+                    }
+                    .testTag("scanner_auto_capture_toggle")
             )
         }
 
@@ -235,6 +348,7 @@ fun CameraXDocumentCaptureView(
                 .fillMaxWidth(0.95f)
                 .weight(1f)
                 .padding(vertical = 10.dp)
+                .onSizeChanged { previewContainerSize = it }
                 .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xFF0A1020))
                 .border(
@@ -270,9 +384,13 @@ fun CameraXDocumentCaptureView(
                                     .also { analysis ->
                                         analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                                             try {
+                                                val rot = ((imageProxy.imageInfo.rotationDegrees % 360) + 360) % 360
+                                                val dispW = if (rot == 90 || rot == 270) imageProxy.height else imageProxy.width
+                                                val dispH = if (rot == 90 || rot == 270) imageProxy.width else imageProxy.height
                                                 val det = DocumentEdgeDetector.detectFromImageProxy(imageProxy)
                                                 val update = stabilityTracker.update(det, isAutoCaptureEnabled)
                                                 previewView.post {
+                                                    lastAnalysisSize = IntSize(dispW.coerceAtLeast(1), dispH.coerceAtLeast(1))
                                                     quadState = update
                                                 }
                                             } catch (_: Exception) {
@@ -304,10 +422,33 @@ fun CameraXDocumentCaptureView(
             }
 
             // Real-time Quad Edge Detection Overlay or Reticle Fallback
-            Canvas(modifier = Modifier.fillMaxSize()) {
+            val viewportA11yDesc = ScannerAlignmentCueCoordinator.buildViewportAccessibilityDescription(
+                hasCameraPermission = hasCameraPermission,
+                cameraError = cameraProviderError,
+                hasQuad = quadState.smoothedQuad != null,
+                isStable = quadState.isStable,
+                isAutoCaptureEnabled = isAutoCaptureEnabled
+            )
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .semantics {
+                        contentDescription = viewportA11yDesc
+                    }
+                    .testTag("scanner_edge_overlay_canvas")
+            ) {
                 val w = size.width
                 val h = size.height
-                val q = quadState.smoothedQuad
+                val rawQ = quadState.smoothedQuad
+                val q = rawQ?.let {
+                    DocumentEdgeDetector.mapAnalysisQuadToPreview(
+                        quad = it,
+                        analysisWidth = lastAnalysisSize.width,
+                        analysisHeight = lastAnalysisSize.height,
+                        previewWidth = w.toInt().coerceAtLeast(1),
+                        previewHeight = h.toInt().coerceAtLeast(1)
+                    )
+                }
                 if (q != null && hasCameraPermission && cameraProviderError == null) {
                     val pTl = Offset(q.topLeft.x * w, q.topLeft.y * h)
                     val pTr = Offset(q.topRight.x * w, q.topRight.y * h)
@@ -323,12 +464,19 @@ fun CameraXDocumentCaptureView(
                     }
                     val overlayColor = if (quadState.isStable) AdfEmerald else AdfElectricCyan
                     drawPath(polyPath, color = overlayColor.copy(alpha = 0.18f * pulseAlpha))
+                    // Dark outer outline keeps detected polygon legible over bright white paper
+                    drawPath(
+                        polyPath,
+                        color = Color(0x99070A10),
+                        style = Stroke(width = 10f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
                     drawPath(
                         polyPath,
                         color = overlayColor.copy(alpha = pulseAlpha),
                         style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
                     listOf(pTl, pTr, pBr, pBl).forEach { pt ->
+                        drawCircle(color = Color(0xCC070A10), radius = 15f, center = pt)
                         drawCircle(color = Color.White, radius = 12f, center = pt)
                         drawCircle(color = overlayColor, radius = 8f, center = pt)
                     }
@@ -336,6 +484,17 @@ fun CameraXDocumentCaptureView(
                     val arm = 36f
                     val stroke = 6f
                     val col = AdfElectricCyan
+                    val halo = Color(0x99070A10)
+                    // Subtle dark shadow stroke behind reticle corners for high-contrast visibility
+                    drawLine(halo, Offset(24f, 24f), Offset(24f + arm, 24f), stroke + 4f)
+                    drawLine(halo, Offset(24f, 24f), Offset(24f, 24f + arm), stroke + 4f)
+                    drawLine(halo, Offset(w - 24f, 24f), Offset(w - 24f - arm, 24f), stroke + 4f)
+                    drawLine(halo, Offset(w - 24f, 24f), Offset(w - 24f, 24f + arm), stroke + 4f)
+                    drawLine(halo, Offset(24f, h - 24f), Offset(24f + arm, h - 24f), stroke + 4f)
+                    drawLine(halo, Offset(24f, h - 24f), Offset(24f, h - 24f - arm), stroke + 4f)
+                    drawLine(halo, Offset(w - 24f, h - 24f), Offset(w - 24f - arm, h - 24f), stroke + 4f)
+                    drawLine(halo, Offset(w - 24f, h - 24f), Offset(w - 24f, h - 24f - arm), stroke + 4f)
+
                     drawLine(col, Offset(24f, 24f), Offset(24f + arm, 24f), stroke)
                     drawLine(col, Offset(24f, 24f), Offset(24f, 24f + arm), stroke)
                     drawLine(col, Offset(w - 24f, 24f), Offset(w - 24f - arm, 24f), stroke)
@@ -434,13 +593,33 @@ fun CameraXDocumentCaptureView(
                 modifier = Modifier
                     .size(82.dp)
                     .clip(CircleShape)
-                    .background((if (quadState.isStable) AdfEmerald else AdfElectricCyan).copy(alpha = 0.2f))
-                    .border(2.dp, if (quadState.isStable) AdfEmerald else AdfElectricCyan, CircleShape)
-                    .clickable {
+                    .background((if (quadState.isStable) AdfEmerald else AdfElectricCyan).copy(alpha = 0.24f))
+                    .border(2.5.dp, if (quadState.isStable) AdfEmerald else AdfElectricCyan, CircleShape)
+                    .clickable(
+                        onClickLabel = if (!hasCameraPermission) "Enable Camera Permission" else "Capture document photo"
+                    ) {
                         if (!hasCameraPermission) {
                             onRequestPermission()
                         } else {
-                            triggerCapture(quadState.smoothedQuad)
+                            val previewMapped = quadState.smoothedQuad?.let {
+                                DocumentEdgeDetector.mapAnalysisQuadToPreview(
+                                    quad = it,
+                                    analysisWidth = lastAnalysisSize.width,
+                                    analysisHeight = lastAnalysisSize.height,
+                                    previewWidth = previewContainerSize.width,
+                                    previewHeight = previewContainerSize.height
+                                )
+                            }
+                            triggerCapture(previewMapped)
+                        }
+                    }
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = when {
+                            !hasCameraPermission -> "Enable live camera permission"
+                            isCapturingNow -> "Capturing document page"
+                            quadState.isStable -> "Document locked. Tap to capture page"
+                            else -> "Capture document photo"
                         }
                     }
                     .testTag("scanner_shutter_button"),
@@ -460,11 +639,16 @@ fun CameraXDocumentCaptureView(
                     onClick = onReviewPages,
                     shape = RoundedCornerShape(14.dp),
                     color = AdfElectricCyan,
-                    modifier = Modifier.testTag("scanner_review_badge")
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .semantics {
+                            contentDescription = "Review $scannedCount scanned pages"
+                        }
+                        .testTag("scanner_review_badge")
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
                     ) {
                         Text(
                             text = "Done ($scannedCount)",
@@ -478,5 +662,27 @@ fun CameraXDocumentCaptureView(
                 Spacer(modifier = Modifier.size(52.dp))
             }
         }
+    }
+}
+
+private fun readCapturedImageBounds(file: File, fallback: IntSize): IntSize {
+    return try {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, opts)
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+            fallback
+        } else {
+            val orientation = ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+            val swapped = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+                orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+                orientation == ExifInterface.ORIENTATION_TRANSVERSE
+            if (swapped) IntSize(opts.outHeight, opts.outWidth) else IntSize(opts.outWidth, opts.outHeight)
+        }
+    } catch (_: Exception) {
+        fallback
     }
 }

@@ -19,20 +19,21 @@ import kotlin.math.roundToInt
  * Professional document enhancement filter modes
  */
 enum class ScanFilter(val label: String, val description: String) {
-    WHITE_GREY("White & Grey", "Whitens paper background & sharpens grey text/lines"),
-    MAGIC_COLOR("Magic Color", "Whitens paper & sharpens text while preserving colors"),
-    CLEAN_TEXT("Clean B&W", "High-contrast photocopier black & white"),
+    ORIGINAL("Original", "Natural camera capture — lossless un-filtered source"),
     GRAYSCALE("Grayscale", "Smooth monochrome document"),
+    CLEAN_TEXT("Clean B&W", "High-contrast photocopier black & white"),
+    WHITE_GREY("Enhanced", "Whitens paper background & sharpens grey text/lines"),
+    MAGIC_COLOR("Magic Color", "Whitens paper & sharpens text while preserving colors"),
     HIGH_CONTRAST("High Contrast", "Removes shadows & glare with maximum contrast"),
-    WARM_PAPER("Warm Paper", "Eye-comfort sepia tint"),
-    ORIGINAL("Original", "Natural camera capture")
+    WARM_PAPER("Warm Paper", "Eye-comfort sepia tint")
 }
 
 data class ScannedPage(
     val id: String = UUID.randomUUID().toString(),
     val sourceUri: Uri,
+    val uncroppedSourceUri: Uri = sourceUri,
     val rotationDegrees: Int = 0,
-    val filter: ScanFilter = ScanFilter.WHITE_GREY,
+    val filter: ScanFilter = ScanFilter.ORIGINAL,
     val filterIntensity: Float = 1.0f,
     val cropQuad: DocumentEdgeDetector.NormalizedQuad? = null
 )
@@ -216,8 +217,11 @@ object DocumentScanProcessor {
      * (TL, TR, BR, BL) onto an upright rectangular document bitmap using Matrix.setPolyToPoly.
      */
     fun warpPerspectiveQuad(source: Bitmap, quad: DocumentEdgeDetector.NormalizedQuad): Bitmap {
-        val sw = source.width.toFloat()
-        val sh = source.height.toFloat()
+        if (!DocumentEdgeDetector.isValidConvexQuad(quad)) {
+            return source.copy(Bitmap.Config.ARGB_8888, false)
+        }
+        val sw = source.width.toFloat().coerceAtLeast(1f)
+        val sh = source.height.toFloat().coerceAtLeast(1f)
         val tlx = (quad.topLeft.x * sw).coerceIn(0f, sw)
         val tly = (quad.topLeft.y * sh).coerceIn(0f, sh)
         val trx = (quad.topRight.x * sw).coerceIn(0f, sw)
@@ -246,7 +250,7 @@ object DocumentScanProcessor {
 
         val matrix = Matrix()
         val ok = matrix.setPolyToPoly(srcPts, 0, dstPts, 0, 4)
-        if (!ok) {
+        if (!ok || matrix.isIdentity && outW == source.width && outH == source.height) {
             return trimPageMargins(source, 0.04f)
         }
 
@@ -286,111 +290,149 @@ object DocumentScanProcessor {
         ocrResults: Map<Int, OcrPageResult>? = null,
         ocrTextOverrides: Map<Int, String>? = null
     ): File = withContext(Dispatchers.IO) {
+        if (pages.isEmpty()) {
+            throw IllegalArgumentException("At least one scanned page is required to generate a PDF.")
+        }
+
         val pdfDocument = PdfDocument()
 
         // Standard A4 dimensions in points (72 DPI standard, scaled cleanly)
         val standardWidth = if (pageSizeA4) 595 else 612
         val standardHeight = if (pageSizeA4) 842 else 792
 
-        pages.forEachIndexed { index, scannedPage ->
-            val rawBitmap = loadBitmapFromUri(context, scannedPage.sourceUri)
-            if (rawBitmap != null) {
-                val warped = scannedPage.cropQuad?.let { quad ->
-                    warpPerspectiveQuad(rawBitmap, quad)
-                }
-                val inputForFilter = warped ?: rawBitmap
-                val processed = processBitmap(
-                    source = inputForFilter,
-                    filter = scannedPage.filter,
-                    rotationDegrees = scannedPage.rotationDegrees,
-                    filterIntensity = scannedPage.filterIntensity
-                )
-                if (warped != null && warped !== processed && !warped.isRecycled) {
-                    warped.recycle()
-                }
+        var writtenPages = 0
+        try {
+            pages.forEachIndexed { index, scannedPage ->
+                val rawBitmap = loadBitmapFromUri(context, scannedPage.sourceUri)
+                if (rawBitmap != null) {
+                    var warped: Bitmap? = null
+                    var processed: Bitmap? = null
+                    var page: PdfDocument.Page? = null
+                    try {
+                        warped = scannedPage.cropQuad?.let { quad ->
+                            warpPerspectiveQuad(rawBitmap, quad)
+                        }
+                        val inputForFilter = warped ?: rawBitmap
+                        processed = processBitmap(
+                            source = inputForFilter,
+                            filter = scannedPage.filter,
+                            rotationDegrees = scannedPage.rotationDegrees,
+                            filterIntensity = scannedPage.filterIntensity
+                        )
+                        if (warped != null && warped !== processed && !warped.isRecycled) {
+                            warped.recycle()
+                            warped = null
+                        }
 
-                val pageInfo = PdfDocument.PageInfo.Builder(standardWidth, standardHeight, index + 1).create()
-                val page = pdfDocument.startPage(pageInfo)
-                val canvas = page.canvas
+                        val pageInfo = PdfDocument.PageInfo.Builder(standardWidth, standardHeight, writtenPages + 1).create()
+                        page = pdfDocument.startPage(pageInfo)
+                        val canvas = page.canvas
 
-                // Fill page background with crisp white paper
-                canvas.drawColor(android.graphics.Color.WHITE)
+                        // Fill page background with crisp white paper
+                        canvas.drawColor(android.graphics.Color.WHITE)
 
-                // Calculate aspect ratio scaling to fit cleanly on document page with standard margins
-                val margin = 20f
-                val availW = standardWidth - (margin * 2)
-                val availH = standardHeight - (margin * 2)
+                        // Calculate aspect ratio scaling to fit cleanly on document page with standard margins
+                        val margin = 20f
+                        val availW = standardWidth - (margin * 2)
+                        val availH = standardHeight - (margin * 2)
 
-                val scale = min(availW / processed.width.toFloat(), availH / processed.height.toFloat())
-                val destW = processed.width * scale
-                val destH = processed.height * scale
+                        val scale = min(availW / processed.width.toFloat(), availH / processed.height.toFloat())
+                        val destW = processed.width * scale
+                        val destH = processed.height * scale
 
-                val left = margin + (availW - destW) / 2f
-                val top = margin + (availH - destH) / 2f
+                        val left = margin + (availW - destW) / 2f
+                        val top = margin + (availH - destH) / 2f
 
-                val destRect = RectF(left, top, left + destW, top + destH)
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                canvas.drawBitmap(processed, null, destRect, paint)
+                        val destRect = RectF(left, top, left + destW, top + destH)
+                        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                        canvas.drawBitmap(processed, null, destRect, paint)
 
-                // Embed searchable OCR invisible text layer if available (honoring user edits when present)
-                val customOverride = ocrTextOverrides?.get(index)?.trim()
-                val ocrPage = ocrResults?.get(index)
-                if (!customOverride.isNullOrBlank()) {
-                    val ocrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = android.graphics.Color.TRANSPARENT
-                        textSize = 10f
-                    }
-                    val overrideLines = customOverride.split('\n').filter { it.isNotBlank() }
-                    val lineStep = (destRect.height() / overrideLines.size.coerceAtLeast(1)).coerceIn(10f, 24f)
-                    overrideLines.forEachIndexed { lineIdx, lineText ->
-                        val y = destRect.top + 16f + (lineIdx * lineStep)
-                        if (y < destRect.bottom) {
-                            canvas.drawText(lineText, destRect.left + 12f, y, ocrPaint)
+                        // Embed searchable OCR invisible text layer if available (honoring user edits when present)
+                        val customOverride = ocrTextOverrides?.get(index)?.trim()
+                        val ocrPage = ocrResults?.get(index)
+                        if (!customOverride.isNullOrBlank()) {
+                            val ocrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                color = android.graphics.Color.TRANSPARENT
+                                textSize = 10f
+                            }
+                            val overrideLines = customOverride.split('\n').filter { it.isNotBlank() }
+                            val lineStep = (destRect.height() / overrideLines.size.coerceAtLeast(1)).coerceIn(10f, 24f)
+                            overrideLines.forEachIndexed { lineIdx, lineText ->
+                                val y = destRect.top + 16f + (lineIdx * lineStep)
+                                if (y < destRect.bottom) {
+                                    canvas.drawText(lineText, destRect.left + 12f, y, ocrPaint)
+                                }
+                            }
+                        } else if (ocrPage != null && ocrPage.blocks.isNotEmpty()) {
+                            val ocrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                color = android.graphics.Color.TRANSPARENT // Transparent text layer in PDF stream
+                            }
+
+                            ocrPage.blocks.forEach { block ->
+                                block.lines.forEach { line ->
+                                    val box = line.boundingBox
+                                    val lineLeft = destRect.left + (box.left * destRect.width())
+                                    val lineTop = destRect.top + (box.top * destRect.height())
+                                    val lineH = box.height() * destRect.height()
+
+                                    val baselineY = lineTop + (lineH * 0.8f)
+                                    ocrPaint.textSize = Math.max(8f, lineH * 0.75f)
+
+                                    canvas.drawText(line.text, lineLeft, baselineY, ocrPaint)
+                                }
+                            }
+                        }
+
+                        pdfDocument.finishPage(page)
+                        page = null
+                        writtenPages++
+                    } finally {
+                        if (page != null) {
+                            try {
+                                pdfDocument.finishPage(page)
+                            } catch (_: Exception) {}
+                        }
+                        if (warped != null && warped !== rawBitmap && !warped.isRecycled) {
+                            warped.recycle()
+                        }
+                        if (processed != null && processed !== rawBitmap && processed !== warped && !processed.isRecycled) {
+                            processed.recycle()
+                        }
+                        if (!rawBitmap.isRecycled) {
+                            rawBitmap.recycle()
                         }
                     }
-                } else if (ocrPage != null && ocrPage.blocks.isNotEmpty()) {
-                    val ocrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = android.graphics.Color.TRANSPARENT // Transparent text layer in PDF stream
-                    }
-
-                    ocrPage.blocks.forEach { block ->
-                        block.lines.forEach { line ->
-                            val box = line.boundingBox
-                            val lineLeft = destRect.left + (box.left * destRect.width())
-                            val lineTop = destRect.top + (box.top * destRect.height())
-                            val lineH = box.height() * destRect.height()
-
-                            val baselineY = lineTop + (lineH * 0.8f)
-                            ocrPaint.textSize = Math.max(8f, lineH * 0.75f)
-
-                            canvas.drawText(line.text, lineLeft, baselineY, ocrPaint)
-                        }
-                    }
                 }
-
-                pdfDocument.finishPage(page)
-                if (processed != rawBitmap) {
-                    processed.recycle()
-                }
-                rawBitmap.recycle()
             }
+
+            if (writtenPages == 0) {
+                throw IllegalStateException("Unable to decode any scanned pages for PDF export.")
+            }
+
+            // Save PDF file in local app documents storage
+            val cleanName = title.trim()
+                .replace(Regex("[^a-zA-Z0-9_\\-\\s]"), "")
+                .replace("\\s+".toRegex(), "_")
+                .ifEmpty { "Scan_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}" }
+
+            val scansDir = File(context.filesDir, "scans").apply { if (!exists()) mkdirs() }
+            val finalPdfFile = File(scansDir, "$cleanName.pdf")
+
+            try {
+                FileOutputStream(finalPdfFile).use { out ->
+                    pdfDocument.writeTo(out)
+                }
+            } catch (t: Throwable) {
+                if (finalPdfFile.exists()) finalPdfFile.delete()
+                throw t
+            }
+
+            finalPdfFile
+        } finally {
+            try {
+                pdfDocument.close()
+            } catch (_: Exception) {}
         }
-
-        // Save PDF file in local app documents storage
-        val cleanName = title.trim()
-            .replace(Regex("[^a-zA-Z0-9_\\-\\s]"), "")
-            .replace("\\s+".toRegex(), "_")
-            .ifEmpty { "Scan_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}" }
-
-        val scansDir = File(context.filesDir, "scans").apply { if (!exists()) mkdirs() }
-        val finalPdfFile = File(scansDir, "$cleanName.pdf")
-
-        FileOutputStream(finalPdfFile).use { out ->
-            pdfDocument.writeTo(out)
-        }
-        pdfDocument.close()
-
-        finalPdfFile
     }
 }
 

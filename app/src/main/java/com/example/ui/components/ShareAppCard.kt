@@ -186,7 +186,7 @@ fun ShareAppCard(
                         .height(44.dp)
                         .testTag("save_qr_code_button"),
                     shape = RoundedCornerShape(12.dp),
-                    border = ButtonDefaults.outlinedButtonBorder.copy(
+                    border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(
                         brush = Brush.horizontalGradient(listOf(AdfBorderSubtle, AdfBorderSubtle))
                     )
                 ) {

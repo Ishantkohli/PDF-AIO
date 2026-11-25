@@ -1,163 +1,236 @@
 package com.example
 
+import android.Manifest
+import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.*
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.fragment.app.FragmentActivity
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Feedback
+import androidx.compose.material.icons.filled.VolunteerActivism
 import androidx.compose.material3.*
+import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
+import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
+import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Feedback
-import androidx.compose.material.icons.filled.VolunteerActivism
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.fps.DisplayRefreshRateManager
 import com.example.data.fps.FpsMonitor
+import com.example.data.fps.JankMetricsTracker
+import com.example.data.legal.LegalConsentManager
 import com.example.ui.AppScreen
 import com.example.ui.PdfViewModel
 import com.example.ui.components.AdfIcon
-import com.example.ui.components.RealTimeFpsHud
-import com.example.ui.screens.BootupShowcaseScreen
-import com.example.ui.screens.ConversionHubScreen
-import com.example.ui.screens.CreditScreen
-import com.example.ui.screens.DocumentScannerScreen
-import com.example.ui.screens.HomeScreen
-import com.example.ui.screens.PageManagerScreen
-import com.example.ui.screens.ReaderScreen
-import com.example.ui.screens.SignatureVaultScreen
-import com.example.ui.screens.ToolsScreen
+import com.example.ui.navigation.NavigationTransitions
+import com.example.ui.screens.*
 import com.example.ui.theme.*
+import com.example.update.AppReleaseInfo
+import com.example.update.UpdateCheckAlarmReceiver
+import com.example.update.UpdateOverlayHost
+import com.example.update.UpdatePushCoordinator
+import com.example.update.UpdateViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+private data class MainNavTab(
+    val screen: AppScreen,
+    val label: String,
+    val testTag: String
+)
 
+class MainActivity : FragmentActivity() {
+
+    private val activeIntentFlow = MutableStateFlow<Intent?>(null)
+
+    @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Initialize hardware display refresh rates and enforce 60 FPS lock
+        // Respect OS native / user-preferred refresh rate (60 / 90 / 120+ Hz) & initialize telemetry
         DisplayRefreshRateManager.initialize(this)
-        DisplayRefreshRateManager.lock60Fps(this)
         ThemeManager.initialize(this)
-        FpsMonitor.start()
+        if (savedInstanceState == null && intent != null && !intent.getBooleanExtra(EXTRA_INTENT_CONSUMED, false)) {
+            activeIntentFlow.value = intent
+        }
 
         setContent {
+            val windowSizeClass = calculateWindowSizeClass(this)
+            val useNavigationRail = windowSizeClass.widthSizeClass >= WindowWidthSizeClass.Medium
             val activeThemeStyle by ThemeManager.currentTheme.collectAsStateWithLifecycle()
+
             AcrobatTheme(colorScheme = ThemeManager.getColorScheme(activeThemeStyle)) {
-                val context = androidx.compose.ui.platform.LocalContext.current
+                val context = LocalContext.current
+                val lifecycleOwner = LocalLifecycleOwner.current
                 val isLiquidTheme = activeThemeStyle == AppThemeStyle.LIQUID_GLASS || activeThemeStyle == AppThemeStyle.FROSTED_CRYSTAL
                 var requiresLegalConsent by remember {
-                    mutableStateOf(com.example.data.legal.LegalConsentManager.needsConsent(context))
+                    mutableStateOf(LegalConsentManager.needsConsent(context))
                 }
                 val consentTriggerReason = remember(requiresLegalConsent) {
-                    com.example.data.legal.LegalConsentManager.getTriggerReason(context)
+                    LegalConsentManager.getTriggerReason(context)
                 }
 
-                if (requiresLegalConsent) {
-                    val consentScreenContent = @Composable {
-                        com.example.ui.screens.LegalConsentGateScreen(
-                            triggerReason = consentTriggerReason,
-                            onAccept = {
-                                com.example.data.legal.LegalConsentManager.recordAcceptance(context)
-                                requiresLegalConsent = false
-                            },
-                            onDeny = {
-                                val activity = context as? android.app.Activity
-                                activity?.finishAffinity()
-                                activity?.finishAndRemoveTask()
+                val rootStage = @Composable {
+                    AnimatedContent(
+                        targetState = requiresLegalConsent,
+                        label = "LegalConsentToViewerTransition",
+                        transitionSpec = NavigationTransitions.legalConsentToMainSpec(),
+                        modifier = Modifier.fillMaxSize()
+                    ) { showConsentGate ->
+                        if (showConsentGate) {
+                            LegalConsentGateScreen(
+                                triggerReason = consentTriggerReason,
+                                onAccept = {
+                                    LegalConsentManager.recordAcceptance(context)
+                                    requiresLegalConsent = false
+                                },
+                                onDeny = {
+                                    val activity = context as? Activity
+                                    activity?.finishAffinity()
+                                    activity?.finishAndRemoveTask()
+                                }
+                            )
+                        } else {
+                            val viewModel: PdfViewModel = viewModel()
+                            val updateViewModel: UpdateViewModel = viewModel()
+                            val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
+                            val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
+                            val updateMessage by updateViewModel.userMessage.collectAsStateWithLifecycle()
+                            val pendingIntent by activeIntentFlow.collectAsStateWithLifecycle()
+                            val snackbarHostState = remember { SnackbarHostState() }
+                            val scope = rememberCoroutineScope()
+
+                            // Periodic update check + FCM subscription sync
+                            LaunchedEffect(Unit) {
+                                UpdatePushCoordinator.ensureTopicSubscribed(context)
+                                UpdateCheckAlarmReceiver.schedulePeriodicCheck(context)
+                                updateViewModel.checkForUpdates(context, manual = false)
                             }
-                        )
-                    }
-                    if (isLiquidTheme) {
-                        LiquidGlassBackground { consentScreenContent() }
-                    } else {
-                        consentScreenContent()
-                    }
-                } else {
-                    val viewModel: PdfViewModel = viewModel()
-                    val updateViewModel: com.example.update.UpdateViewModel = viewModel()
-                    val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
-                    val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
-                    val updateMessage by updateViewModel.userMessage.collectAsStateWithLifecycle()
-                    val showFpsHud by viewModel.showFpsHud.collectAsStateWithLifecycle()
-                    val snackbarHostState = remember { SnackbarHostState() }
-                    val scope = rememberCoroutineScope()
 
-                    // Background check for PDF (AIO) app updates on startup + periodic 8-hour scheduler
-                    LaunchedEffect(Unit) {
-                        com.example.update.UpdateCheckAlarmReceiver.schedulePeriodicCheck(context)
-                        updateViewModel.checkForUpdates(context, manual = false)
-                    }
+                            // Foreground resume fallback update check + Private Vault auto-lock timer
+                            DisposableEffect(lifecycleOwner) {
+                                val observer = LifecycleEventObserver { _, event ->
+                                    when (event) {
+                                        Lifecycle.Event.ON_START -> viewModel.onAppForegrounded()
+                                        Lifecycle.Event.ON_RESUME -> updateViewModel.checkForegroundFallback(context)
+                                        Lifecycle.Event.ON_STOP -> viewModel.onAppBackgrounded()
+                                        else -> {}
+                                    }
+                                }
+                                lifecycleOwner.lifecycle.addObserver(observer)
+                                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                            }
 
-                    // Global BackHandler: Navigate back to Home from secondary tabs
-                    if (currentScreen in listOf(AppScreen.CONVERSION_HUB, AppScreen.SIGNATURE_VAULT, AppScreen.SUPPORT, AppScreen.CREDITS, AppScreen.FEEDBACK, AppScreen.LEGAL_CENTER)) {
-                        BackHandler {
-                            viewModel.navigateTo(AppScreen.HOME)
-                        }
-                    }
+                            // Navigate back to Home from secondary top-level destinations
+                            if (currentScreen in listOf(
+                                    AppScreen.CONVERSION_HUB,
+                                    AppScreen.SIGNATURE_VAULT,
+                                    AppScreen.SUPPORT,
+                                    AppScreen.CREDITS,
+                                    AppScreen.FEEDBACK,
+                                    AppScreen.LEGAL_CENTER,
+                                    AppScreen.PRIVATE_VAULT
+                                )
+                            ) {
+                                BackHandler {
+                                    viewModel.navigateTo(AppScreen.HOME)
+                                }
+                            }
 
-                    // Handle status messages
-                    LaunchedEffect(statusMessage) {
-                        statusMessage?.let { msg ->
-                            scope.launch {
-                                snackbarHostState.showSnackbar(msg)
+                            LaunchedEffect(statusMessage) {
+                                val msg = statusMessage ?: return@LaunchedEffect
                                 viewModel.clearStatusMessage()
+                                scope.launch {
+                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                    snackbarHostState.showSnackbar(msg)
+                                }
                             }
-                        }
-                    }
 
-                    // Handle update messages
-                    LaunchedEffect(updateMessage) {
-                        updateMessage?.let { msg ->
-                            scope.launch {
-                                snackbarHostState.showSnackbar(msg)
+                            LaunchedEffect(updateMessage) {
+                                val msg = updateMessage ?: return@LaunchedEffect
                                 updateViewModel.clearUserMessage()
+                                scope.launch {
+                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                    snackbarHostState.showSnackbar(msg)
+                                }
                             }
-                        }
-                    }
 
-                    // Handle intent when opening PDF from outside or tapping update notification
-                    LaunchedEffect(intent) {
-                        handleIntent(intent, viewModel, updateViewModel)
-                    }
-
-                    // Request notification permission on Android 13+ (API 33+)
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                        val notificationPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-                            contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
-                        ) { isGranted ->
-                            android.util.Log.d("MainActivity", "POST_NOTIFICATIONS permission: $isGranted")
-                        }
-
-                        LaunchedEffect(Unit) {
-                            if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                                notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                            // Process cold-start and warm-start external PDF/TXT or Update notification intents
+                            LaunchedEffect(pendingIntent) {
+                                pendingIntent?.let { incoming ->
+                                    if (!incoming.getBooleanExtra(EXTRA_INTENT_CONSUMED, false)) {
+                                        incoming.putExtra(EXTRA_INTENT_CONSUMED, true)
+                                        handleIntent(incoming, viewModel, updateViewModel)
+                                    }
+                                    activeIntentFlow.value = null
+                                }
                             }
-                        }
-                    }
 
-                val appMainContent = @Composable {
-                    Scaffold(
-                        containerColor = if (isLiquidTheme) Color.Transparent else MaterialTheme.colorScheme.background,
-                        snackbarHost = { SnackbarHost(snackbarHostState) },
-                        bottomBar = {
+                            // Request notification permission on Android 13+ (API 33+)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                                    contract = ActivityResultContracts.RequestPermission()
+                                ) { isGranted ->
+                                    if (isGranted) {
+                                        UpdatePushCoordinator.ensureTopicSubscribed(context, forceRetry = true)
+                                    }
+                                }
+
+                                LaunchedEffect(Unit) {
+                                    if (ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.POST_NOTIFICATIONS
+                                        ) != PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                }
+                            }
+
+                            val navTabs = remember {
+                                listOf(
+                                    MainNavTab(AppScreen.HOME, "Documents", "nav_tab_documents"),
+                                    MainNavTab(AppScreen.SCANNER, "Scan", "nav_tab_scan"),
+                                    MainNavTab(AppScreen.CONVERSION_HUB, "Converter", "nav_tab_converter"),
+                                    MainNavTab(AppScreen.SIGNATURE_VAULT, "Signature", "nav_tab_signature"),
+                                    MainNavTab(AppScreen.SUPPORT, "Support", "nav_tab_support"),
+                                    MainNavTab(AppScreen.CREDITS, "Developer", "nav_tab_credits"),
+                                    MainNavTab(AppScreen.FEEDBACK, "Feedback", "nav_tab_feedback")
+                                )
+                            }
+
                             val isMainTab = currentScreen in listOf(
                                 AppScreen.HOME,
                                 AppScreen.CONVERSION_HUB,
@@ -166,277 +239,364 @@ class MainActivity : ComponentActivity() {
                                 AppScreen.CREDITS,
                                 AppScreen.FEEDBACK
                             )
-                            if (isMainTab) {
-                                Surface(
-                                    color = if (isLiquidTheme) GlassSurfaceDark else AdfSurfaceCard,
-                                    tonalElevation = 8.dp,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .border(
-                                            width = 1.dp,
-                                            brush = if (isLiquidTheme) LiquidGlassBorderGradient else Brush.horizontalGradient(listOf(AdfBorderSubtle, AdfBorderSubtle)),
-                                            shape = RectangleShape
-                                        )
-                                        .testTag("main_bottom_nav_bar")
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(72.dp)
-                                            .horizontalScroll(rememberScrollState())
-                                            .padding(horizontal = 6.dp),
-                                        horizontalArrangement = Arrangement.SpaceEvenly,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        val navTabs = listOf(
-                                            Triple(AppScreen.HOME, "Documents", "nav_tab_documents"),
-                                            Triple(AppScreen.SCANNER, "Scan", "nav_tab_scan"),
-                                            Triple(AppScreen.CONVERSION_HUB, "Converter", "nav_tab_converter"),
-                                            Triple(AppScreen.SIGNATURE_VAULT, "Signature", "nav_tab_signature"),
-                                            Triple(AppScreen.SUPPORT, "Support", "nav_tab_support"),
-                                            Triple(AppScreen.CREDITS, "Developer", "nav_tab_credits"),
-                                            Triple(AppScreen.FEEDBACK, "Feedback", "nav_tab_feedback")
-                                        )
 
-                                        navTabs.forEach { (screen, label, tag) ->
-                                            val isSelected = currentScreen == screen
-                                            Surface(
-                                                onClick = { viewModel.navigateTo(screen) },
-                                                color = if (isSelected) AdfElectricCyan.copy(alpha = 0.15f) else Color.Transparent,
-                                                shape = RoundedCornerShape(14.dp),
+                            Scaffold(
+                                containerColor = if (isLiquidTheme) Color.Transparent else MaterialTheme.colorScheme.background,
+                                snackbarHost = { SnackbarHost(snackbarHostState) },
+                                bottomBar = {
+                                    AnimatedVisibility(
+                                        visible = isMainTab && !useNavigationRail,
+                                        enter = NavigationTransitions.bottomBarEnter(),
+                                        exit = NavigationTransitions.bottomBarExit()
+                                    ) {
+                                        Surface(
+                                            color = if (isLiquidTheme) GlassSurfaceDark else AdfSurfaceCard,
+                                            tonalElevation = 8.dp,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .border(
+                                                    width = 1.dp,
+                                                    brush = if (isLiquidTheme) {
+                                                        LiquidGlassBorderGradient
+                                                    } else {
+                                                        Brush.horizontalGradient(listOf(AdfBorderSubtle, AdfBorderSubtle))
+                                                    },
+                                                    shape = RectangleShape
+                                                )
+                                                .navigationBarsPadding()
+                                                .testTag("main_bottom_nav_bar")
+                                        ) {
+                                            Row(
                                                 modifier = Modifier
-                                                    .padding(horizontal = 4.dp, vertical = 6.dp)
-                                                    .widthIn(min = 74.dp)
-                                                    .testTag(tag)
+                                                    .fillMaxWidth()
+                                                    .height(72.dp)
+                                                    .horizontalScroll(rememberScrollState())
+                                                    .padding(horizontal = 6.dp),
+                                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                                verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                Column(
-                                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                                    verticalArrangement = Arrangement.Center,
-                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                                ) {
-                                                    when (screen) {
-                                                        AppScreen.HOME -> AdfIcon.FileOpen(
-                                                            size = 20.dp,
-                                                            primaryColor = if (isSelected) AdfElectricCyan else AdfTextMuted,
-                                                            accentColor = if (isSelected) AdfVibrantBlue else AdfTextMuted
-                                                        )
-                                                        AppScreen.SCANNER -> AdfIcon.Camera(
-                                                            size = 20.dp,
-                                                            primaryColor = if (isSelected) AdfElectricCyan else AdfTextMuted,
-                                                            accentColor = if (isSelected) AdfCoral else AdfTextMuted
-                                                        )
-                                                        AppScreen.CONVERSION_HUB -> AdfIcon.Conversion(
-                                                            size = 20.dp,
-                                                            primaryColor = if (isSelected) AdfElectricCyan else AdfTextMuted,
-                                                            secondaryColor = if (isSelected) AdfVibrantBlue else AdfTextMuted,
-                                                            isAnimated = isSelected
-                                                        )
-                                                        AppScreen.SIGNATURE_VAULT -> AdfIcon.SignatureVault(
-                                                            size = 20.dp,
-                                                            primaryColor = if (isSelected) AdfElectricCyan else AdfTextMuted,
-                                                            accentColor = if (isSelected) AdfCyberViolet else AdfTextMuted
-                                                        )
-                                                        AppScreen.SUPPORT -> Icon(
-                                                            imageVector = Icons.Default.VolunteerActivism,
-                                                            contentDescription = "Support",
-                                                            tint = if (isSelected) AdfElectricCyan else AdfTextMuted,
-                                                            modifier = Modifier.size(20.dp)
-                                                        )
-                                                        AppScreen.CREDITS -> AdfIcon.Star(
-                                                            size = 20.dp,
-                                                            isFilled = isSelected,
-                                                            fillColor = if (isSelected) AdfElectricCyan else AdfTextMuted,
-                                                            outlineColor = if (isSelected) AdfElectricCyan else AdfTextMuted
-                                                        )
-                                                        AppScreen.FEEDBACK -> Icon(
-                                                            imageVector = Icons.Default.Feedback,
-                                                            contentDescription = "Feedback",
-                                                            tint = if (isSelected) AdfElectricCyan else AdfTextMuted,
-                                                            modifier = Modifier.size(20.dp)
-                                                        )
-                                                        else -> {}
+                                                navTabs.forEach { tab ->
+                                                    val isSelected = currentScreen == tab.screen
+                                                    Surface(
+                                                        onClick = { viewModel.navigateTo(tab.screen) },
+                                                        color = if (isSelected) AdfElectricCyan.copy(alpha = 0.15f) else Color.Transparent,
+                                                        shape = RoundedCornerShape(14.dp),
+                                                        modifier = Modifier
+                                                            .padding(horizontal = 4.dp, vertical = 6.dp)
+                                                            .widthIn(min = 74.dp)
+                                                            .heightIn(min = 48.dp)
+                                                            .testTag(tab.testTag)
+                                                    ) {
+                                                        Column(
+                                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                                            verticalArrangement = Arrangement.Center,
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                        ) {
+                                                            MainNavTabIcon(tab.screen, isSelected)
+                                                            Spacer(modifier = Modifier.height(4.dp))
+                                                            Text(
+                                                                text = tab.label,
+                                                                fontSize = 11.sp,
+                                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                                color = if (isSelected) AdfElectricCyan else AdfTextMuted,
+                                                                maxLines = 1,
+                                                                softWrap = false
+                                                            )
+                                                        }
                                                     }
-                                                    Spacer(modifier = Modifier.height(4.dp))
-                                                    Text(
-                                                        text = label,
-                                                        fontSize = 11.sp,
-                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                                        color = if (isSelected) AdfElectricCyan else AdfTextMuted,
-                                                        maxLines = 1,
-                                                        softWrap = false
-                                                    )
                                                 }
                                             }
                                         }
                                     }
+                                },
+                                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                                modifier = Modifier.fillMaxSize()
+                            ) { innerPadding ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(innerPadding)
+                                ) {
+                                    // Responsive NavigationRail for unfolded foldables & tablets (Medium / Expanded)
+                                    AnimatedVisibility(visible = isMainTab && useNavigationRail) {
+                                        NavigationRail(
+                                            containerColor = if (isLiquidTheme) GlassSurfaceDark else AdfSurfaceCard,
+                                            contentColor = AdfTextPrimary,
+                                            modifier = Modifier
+                                                .fillMaxHeight()
+                                                .displayCutoutPadding()
+                                                .navigationBarsPadding()
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = AdfBorderSubtle,
+                                                    shape = RectangleShape
+                                                )
+                                                .testTag("main_navigation_rail")
+                                        ) {
+                                            Spacer(modifier = Modifier.height(12.dp))
+                                            navTabs.forEach { tab ->
+                                                val isSelected = currentScreen == tab.screen
+                                                NavigationRailItem(
+                                                    selected = isSelected,
+                                                    onClick = { viewModel.navigateTo(tab.screen) },
+                                                    icon = { MainNavTabIcon(tab.screen, isSelected) },
+                                                    label = {
+                                                        Text(
+                                                            text = tab.label,
+                                                            fontSize = 10.sp,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    },
+                                                    colors = NavigationRailItemDefaults.colors(
+                                                        selectedIconColor = AdfElectricCyan,
+                                                        selectedTextColor = AdfElectricCyan,
+                                                        indicatorColor = AdfElectricCyan.copy(alpha = 0.16f),
+                                                        unselectedIconColor = AdfTextMuted,
+                                                        unselectedTextColor = AdfTextMuted
+                                                    ),
+                                                    modifier = Modifier.testTag(tab.testTag)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                                        AnimatedContent(
+                                            targetState = currentScreen,
+                                            label = "ScreenTransition",
+                                            transitionSpec = NavigationTransitions.appScreenSpec()
+                                        ) { screen ->
+                                            when (screen) {
+                                                AppScreen.BOOTUP_SHOWCASE -> BootupShowcaseScreen(
+                                                    viewModel = viewModel,
+                                                    onFinishBootup = { viewModel.navigateTo(AppScreen.HOME) }
+                                                )
+                                                AppScreen.HOME -> HomeScreen(
+                                                    viewModel = viewModel,
+                                                    updateViewModel = updateViewModel
+                                                )
+                                                AppScreen.SCANNER -> DocumentScannerScreen(
+                                                    viewModel = viewModel,
+                                                    onBack = { viewModel.navigateTo(AppScreen.HOME) }
+                                                )
+                                                AppScreen.CONVERSION_HUB -> ConversionHubScreen(
+                                                    viewModel = viewModel,
+                                                    onSelectConversion = { targetTab ->
+                                                        viewModel.setSelectedToolTab(targetTab)
+                                                        viewModel.navigateTo(AppScreen.TOOLS)
+                                                    },
+                                                    onBack = { viewModel.navigateTo(AppScreen.HOME) }
+                                                )
+                                                AppScreen.READER -> ReaderScreen(viewModel = viewModel)
+                                                AppScreen.TOOLS -> ToolsScreen(viewModel = viewModel)
+                                                AppScreen.SIGNATURE_VAULT -> SignatureVaultScreen(viewModel = viewModel)
+                                                AppScreen.PAGE_MANAGER -> PageManagerScreen(viewModel = viewModel)
+                                                AppScreen.CREDITS -> CreditScreen(
+                                                    viewModel = viewModel,
+                                                    updateViewModel = updateViewModel,
+                                                    onBack = { viewModel.navigateTo(AppScreen.HOME) }
+                                                )
+                                                AppScreen.SUPPORT -> SupportDonateScreen(
+                                                    viewModel = viewModel,
+                                                    onBack = { viewModel.navigateTo(AppScreen.HOME) }
+                                                )
+                                                AppScreen.FEEDBACK -> FeedbackScreen(
+                                                    viewModel = viewModel,
+                                                    onBack = { viewModel.navigateTo(AppScreen.HOME) }
+                                                )
+                                                AppScreen.PDF_DIFF -> PdfDiffScreen(
+                                                    viewModel = viewModel,
+                                                    onBack = { viewModel.navigateTo(AppScreen.HOME) }
+                                                )
+                                                AppScreen.TXT_VIEWER -> TxtViewerScreen(
+                                                    viewModel = viewModel,
+                                                    onBack = { viewModel.closeTxtDocument() }
+                                                )
+                                                AppScreen.LEGAL_CENTER -> LegalPrivacyCenterScreen(
+                                                    onBack = { viewModel.navigateTo(AppScreen.HOME) }
+                                                )
+                                                AppScreen.PRIVATE_VAULT -> PrivateVaultScreen(
+                                                    viewModel = viewModel,
+                                                    onBack = { viewModel.navigateTo(AppScreen.HOME) }
+                                                )
+                                            }
+                                        }
+
+                                        // In-App Update Dialogs & Download Progress Overlay Host
+                                        UpdateOverlayHost(viewModel = updateViewModel)
+                                    }
                                 }
                             }
-                        },
-                        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
-                        modifier = Modifier.fillMaxSize()
-                    ) { innerPadding ->
-                        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                            AnimatedContent(
-                                targetState = currentScreen,
-                                label = "ScreenTransition",
-                                transitionSpec = {
-                                    fadeIn() togetherWith fadeOut()
-                                }
-                            ) { screen ->
-                                when (screen) {
-                                    AppScreen.BOOTUP_SHOWCASE -> BootupShowcaseScreen(
-                                        viewModel = viewModel,
-                                        onFinishBootup = { viewModel.navigateTo(AppScreen.HOME) }
-                                    )
-                                    AppScreen.HOME -> HomeScreen(viewModel = viewModel, updateViewModel = updateViewModel)
-                                    AppScreen.SCANNER -> DocumentScannerScreen(
-                                        viewModel = viewModel,
-                                        onBack = { viewModel.navigateTo(AppScreen.HOME) }
-                                    )
-                                    AppScreen.CONVERSION_HUB -> ConversionHubScreen(
-                                        viewModel = viewModel,
-                                        onSelectConversion = { targetTab ->
-                                            viewModel.setSelectedToolTab(targetTab)
-                                            viewModel.navigateTo(AppScreen.TOOLS)
-                                        },
-                                        onBack = { viewModel.navigateTo(AppScreen.HOME) }
-                                    )
-                                    AppScreen.READER -> ReaderScreen(viewModel = viewModel)
-                                    AppScreen.TOOLS -> ToolsScreen(viewModel = viewModel)
-                                    AppScreen.SIGNATURE_VAULT -> SignatureVaultScreen(viewModel = viewModel)
-                                    AppScreen.PAGE_MANAGER -> PageManagerScreen(viewModel = viewModel)
-                                    AppScreen.CREDITS -> CreditScreen(
-                                        viewModel = viewModel,
-                                        updateViewModel = updateViewModel,
-                                        onBack = { viewModel.navigateTo(AppScreen.HOME) }
-                                    )
-                                    AppScreen.SUPPORT -> com.example.ui.screens.SupportDonateScreen(
-                                        viewModel = viewModel,
-                                        onBack = { viewModel.navigateTo(AppScreen.HOME) }
-                                    )
-                                    AppScreen.FEEDBACK -> com.example.ui.screens.FeedbackScreen(
-                                        viewModel = viewModel,
-                                        onBack = { viewModel.navigateTo(AppScreen.HOME) }
-                                    )
-                                    AppScreen.PDF_DIFF -> com.example.ui.screens.PdfDiffScreen(
-                                        viewModel = viewModel,
-                                        onBack = { viewModel.navigateTo(AppScreen.HOME) }
-                                    )
-                                    AppScreen.TXT_VIEWER -> com.example.ui.screens.TxtViewerScreen(
-                                        viewModel = viewModel,
-                                        onBack = { viewModel.closeTxtDocument() }
-                                    )
-                                    AppScreen.LEGAL_CENTER -> com.example.ui.screens.LegalPrivacyCenterScreen(
-                                        onBack = { viewModel.navigateTo(AppScreen.HOME) }
-                                    )
-                                }
-                            }
-
-
-
-                            // In-App Update Dialogs & Download Progress Overlay Host
-                            com.example.update.UpdateOverlayHost(viewModel = updateViewModel)
                         }
                     }
                 }
 
-                    if (isLiquidTheme) {
-                        LiquidGlassBackground {
-                            appMainContent()
-                        }
-                    } else {
-                        appMainContent()
+                if (isLiquidTheme) {
+                    LiquidGlassBackground {
+                        rootStage()
                     }
+                } else {
+                    rootStage()
                 }
             }
         }
+
+        // Attach Jetpack JankStats frame performance tracking after content view is installed
+        JankMetricsTracker.attach(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        DisplayRefreshRateManager.applyPreferredOrNative(this)
+        FpsMonitor.start()
+        JankMetricsTracker.setTrackingEnabled(true)
+    }
+
+    override fun onPause() {
+        JankMetricsTracker.setTrackingEnabled(false)
+        FpsMonitor.stop()
+        super.onPause()
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        JankMetricsTracker.detach()
         FpsMonitor.stop()
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (!intent.getBooleanExtra(EXTRA_INTENT_CONSUMED, false)) {
+            activeIntentFlow.value = intent
+        }
+    }
+
+    companion object {
+        private const val EXTRA_INTENT_CONSUMED = "com.example.EXTRA_INTENT_CONSUMED"
     }
 
     private fun handleIntent(
         intent: Intent?,
         viewModel: PdfViewModel,
-        updateViewModel: com.example.update.UpdateViewModel? = null
+        updateViewModel: UpdateViewModel? = null
     ) {
         if (intent == null) return
 
         // Handle launcher shortcuts & home screen widget deep links
         val shortcutAction = intent.getStringExtra("shortcut_action")
         when (shortcutAction) {
-            "open_scanner" -> {
-                viewModel.navigateTo(AppScreen.SCANNER)
-                return
-            }
-            "open_signature" -> {
-                viewModel.navigateTo(AppScreen.SIGNATURE_VAULT)
-                return
-            }
-            "open_conversion" -> {
-                viewModel.navigateTo(AppScreen.CONVERSION_HUB)
-                return
-            }
-            "open_images_to_pdf" -> {
-                viewModel.setSelectedToolTab(0)
-                viewModel.navigateTo(AppScreen.TOOLS)
-                return
-            }
-            "open_pdf_to_images" -> {
-                viewModel.setSelectedToolTab(1)
-                viewModel.navigateTo(AppScreen.TOOLS)
-                return
-            }
-            "open_word_to_pdf" -> {
-                viewModel.setSelectedToolTab(2)
-                viewModel.navigateTo(AppScreen.TOOLS)
-                return
-            }
-            "open_pdf_to_word" -> {
-                viewModel.setSelectedToolTab(3)
-                viewModel.navigateTo(AppScreen.TOOLS)
-                return
-            }
-            "open_pdf_to_txt" -> {
-                viewModel.setSelectedToolTab(8)
-                viewModel.navigateTo(AppScreen.TOOLS)
-                return
-            }
-            "open_txt_to_pdf" -> {
-                viewModel.setSelectedToolTab(9)
-                viewModel.navigateTo(AppScreen.TOOLS)
-                return
-            }
-            "open_credits", "open_developer" -> {
-                viewModel.navigateTo(AppScreen.CREDITS)
-                return
-            }
-            "open_support", "open_donate" -> {
-                viewModel.navigateTo(AppScreen.SUPPORT)
-                return
-            }
-            "open_feedback" -> {
-                viewModel.navigateTo(AppScreen.FEEDBACK)
-                return
-            }
+            "open_scanner" -> { viewModel.navigateTo(AppScreen.SCANNER); return }
+            "open_signature" -> { viewModel.navigateTo(AppScreen.SIGNATURE_VAULT); return }
+            "open_conversion" -> { viewModel.navigateTo(AppScreen.CONVERSION_HUB); return }
+            "open_images_to_pdf" -> { viewModel.setSelectedToolTab(0); viewModel.navigateTo(AppScreen.TOOLS); return }
+            "open_pdf_to_images" -> { viewModel.setSelectedToolTab(1); viewModel.navigateTo(AppScreen.TOOLS); return }
+            "open_word_to_pdf" -> { viewModel.setSelectedToolTab(2); viewModel.navigateTo(AppScreen.TOOLS); return }
+            "open_pdf_to_word" -> { viewModel.setSelectedToolTab(3); viewModel.navigateTo(AppScreen.TOOLS); return }
+            "open_pdf_to_txt" -> { viewModel.setSelectedToolTab(8); viewModel.navigateTo(AppScreen.TOOLS); return }
+            "open_txt_to_pdf" -> { viewModel.setSelectedToolTab(9); viewModel.navigateTo(AppScreen.TOOLS); return }
+            "open_credits", "open_developer" -> { viewModel.navigateTo(AppScreen.CREDITS); return }
+            "open_support", "open_donate" -> { viewModel.navigateTo(AppScreen.SUPPORT); return }
+            "open_feedback" -> { viewModel.navigateTo(AppScreen.FEEDBACK); return }
         }
 
-        // Handle notification tap to automatically open update dialog
+        // Handle cold-start / background notification tap to open update dialog immediately
         if (intent.getBooleanExtra("open_update_dialog", false) || intent.action == "ACTION_OPEN_UPDATE_DIALOG") {
-            updateViewModel?.checkForUpdates(this, manual = true)
+            val versionName = intent.getStringExtra("version_name")?.takeIf { it.isNotBlank() }
+            val downloadUrl = intent.getStringExtra("download_url")?.takeIf { it.isNotBlank() }
+            val releaseFromPush = if (versionName != null && downloadUrl != null) {
+                AppReleaseInfo(
+                    versionName = versionName,
+                    versionCode = intent.getIntExtra("version_code", 0),
+                    releaseTitle = intent.getStringExtra("release_title") ?: "PDF (AIO) v$versionName",
+                    releaseNotes = intent.getStringExtra("release_notes") ?: "",
+                    downloadUrl = downloadUrl,
+                    apkFileName = intent.getStringExtra("apk_file_name") ?: "pdf_aio_v$versionName.apk",
+                    apkSize = intent.getLongExtra("apk_size", 0L),
+                    publishedAt = intent.getStringExtra("published_at") ?: "",
+                    htmlUrl = intent.getStringExtra("html_url") ?: ""
+                )
+            } else {
+                null
+            }
+            updateViewModel?.handleNotificationIntent(this, releaseFromPush)
             return
         }
 
-        val uri = intent.data ?: return
-        if (intent.action == Intent.ACTION_VIEW || intent.type == "application/pdf") {
-            viewModel.importPdfFromUri(uri)
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val streamUri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                if (streamUri != null) {
+                    viewModel.importPdfFromUri(streamUri, explicitMimeType = intent.type)
+                    return
+                }
+                if (intent.type == "text/plain") {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    if (!sharedText.isNullOrBlank()) {
+                        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+                            ?.takeIf { it.isNotBlank() }
+                            ?: "Shared Text.txt"
+                        viewModel.openSharedPlainText(sharedText, title = subject)
+                    }
+                }
+            }
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data ?: return
+                viewModel.importPdfFromUri(uri, explicitMimeType = intent.type)
+            }
+            else -> {
+                val uri = intent.data ?: return
+                if (intent.type == "application/pdf" || intent.type == "text/plain") {
+                    viewModel.importPdfFromUri(uri, explicitMimeType = intent.type)
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun MainNavTabIcon(screen: AppScreen, isSelected: Boolean) {
+    when (screen) {
+        AppScreen.HOME -> AdfIcon.FileOpen(
+            size = 20.dp,
+            primaryColor = if (isSelected) AdfElectricCyan else AdfTextMuted,
+            accentColor = if (isSelected) AdfVibrantBlue else AdfTextMuted
+        )
+        AppScreen.SCANNER -> AdfIcon.Camera(
+            size = 20.dp,
+            primaryColor = if (isSelected) AdfElectricCyan else AdfTextMuted,
+            accentColor = if (isSelected) AdfCoral else AdfTextMuted
+        )
+        AppScreen.CONVERSION_HUB -> AdfIcon.Conversion(
+            size = 20.dp,
+            primaryColor = if (isSelected) AdfElectricCyan else AdfTextMuted,
+            secondaryColor = if (isSelected) AdfVibrantBlue else AdfTextMuted,
+            isAnimated = isSelected
+        )
+        AppScreen.SIGNATURE_VAULT -> AdfIcon.SignatureVault(
+            size = 20.dp,
+            primaryColor = if (isSelected) AdfElectricCyan else AdfTextMuted,
+            accentColor = if (isSelected) AdfCyberViolet else AdfTextMuted
+        )
+        AppScreen.SUPPORT -> Icon(
+            imageVector = Icons.Default.VolunteerActivism,
+            contentDescription = "Support",
+            tint = if (isSelected) AdfElectricCyan else AdfTextMuted,
+            modifier = Modifier.size(20.dp)
+        )
+        AppScreen.CREDITS -> AdfIcon.Star(
+            size = 20.dp,
+            isFilled = isSelected,
+            fillColor = if (isSelected) AdfElectricCyan else AdfTextMuted,
+            outlineColor = if (isSelected) AdfElectricCyan else AdfTextMuted
+        )
+        AppScreen.FEEDBACK -> Icon(
+            imageVector = Icons.Default.Feedback,
+            contentDescription = "Feedback",
+            tint = if (isSelected) AdfElectricCyan else AdfTextMuted,
+            modifier = Modifier.size(20.dp)
+        )
+        else -> {}
     }
 }

@@ -218,8 +218,8 @@ object DeviceDocumentScanner {
             }
         }
 
-        // Sort descending by last modified date, distinct by title + file size
-        resultList.distinctBy { "${it.title.lowercase()}_${it.sizeBytes}" }
+        // Sort descending by last modified date, distinct by canonical storage location
+        resultList.distinctBy { dedupKey(it.path, it.uri) }
             .sortedByDescending { it.dateModified }
     }
 
@@ -251,13 +251,14 @@ object DeviceDocumentScanner {
 
                 if (type != null) {
                     val abs = f.absolutePath
-                    val key = "${name.lowercase()}_${f.length()}"
+                    val fileUri = Uri.fromFile(f)
+                    val key = dedupKey(abs, fileUri)
                     if (visitedKeys.add(key)) {
                         resultList.add(
                             DeviceFileItem(
                                 id = abs.hashCode().toLong(),
                                 title = name,
-                                uri = Uri.fromFile(f),
+                                uri = fileUri,
                                 path = abs,
                                 mimeType = getMimeTypeForExtension(ext),
                                 sizeBytes = f.length(),
@@ -317,13 +318,14 @@ object DeviceDocumentScanner {
 
                 if (type != null) {
                     val contentUri = ContentUris.withAppendedId(collectionUri, id)
-                    val key = "${name.lowercase()}_$size"
+                    val resolvedUri = if (path.isNotEmpty() && File(path).exists()) Uri.fromFile(File(path)) else contentUri
+                    val key = dedupKey(path, resolvedUri)
                     if (visitedKeys.add(key)) {
                         resultList.add(
                             DeviceFileItem(
                                 id = id,
                                 title = name,
-                                uri = if (path.isNotEmpty() && File(path).exists()) Uri.fromFile(File(path)) else contentUri,
+                                uri = resolvedUri,
                                 path = path,
                                 mimeType = mime.ifEmpty { getMimeTypeForExtension(ext) },
                                 sizeBytes = size,
@@ -374,7 +376,7 @@ object DeviceDocumentScanner {
 
                     if (type != null) {
                         val fileDocUri = DocumentsContract.buildDocumentUriUsingTree(rootTreeUri, childDocId)
-                        val key = "${name.lowercase()}_$size"
+                        val key = dedupKey("", fileDocUri)
                         if (visitedKeys.add(key)) {
                             results.add(
                                 DeviceFileItem(
@@ -396,6 +398,15 @@ object DeviceDocumentScanner {
             Log.e(TAG, "Error scanning document tree: ${e.message}", e)
         }
         results
+    }
+
+    fun dedupKey(path: String, uri: Uri): String {
+        val trimmed = path.trim()
+        if (trimmed.isNotEmpty()) {
+            val canonical = runCatching { File(trimmed).canonicalPath }.getOrDefault(trimmed)
+            return "path:${canonical.lowercase()}"
+        }
+        return "uri:${uri}"
     }
 
     private fun getFileTypeFromExtension(ext: String): DeviceFileType? {

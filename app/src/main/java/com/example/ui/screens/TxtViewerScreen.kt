@@ -134,7 +134,7 @@ fun TxtViewerScreen(
                     // Crystalline glossy back button on Liquid themes, crisp pill on standard themes
                     Box(
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .background(
                                 if (isLiquidTheme) Brush.verticalGradient(
@@ -153,7 +153,9 @@ fun TxtViewerScreen(
                     ) {
                         IconButton(
                             onClick = onBack,
-                            modifier = Modifier.testTag("txt_viewer_back_button")
+                            modifier = Modifier
+                                .defaultMinSize(48.dp, 48.dp)
+                                .testTag("txt_viewer_back_button")
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -208,12 +210,16 @@ fun TxtViewerScreen(
 
                     IconButton(
                         onClick = {
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_SUBJECT, doc.title)
-                                putExtra(Intent.EXTRA_TEXT, doc.fullText.take(100_000))
+                            try {
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, doc.title)
+                                    putExtra(Intent.EXTRA_TEXT, doc.fullText.take(100_000))
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "Share TXT Content"))
+                            } catch (_: Exception) {
+                                android.widget.Toast.makeText(context, "No compatible sharing app found", android.widget.Toast.LENGTH_SHORT).show()
                             }
-                            context.startActivity(Intent.createChooser(sendIntent, "Share TXT Content"))
                         },
                         modifier = Modifier.testTag("txt_viewer_share_button")
                     ) {
@@ -265,7 +271,7 @@ fun TxtViewerScreen(
                                     currentMatchPtr = prev
                                     scope.launch { listState.animateScrollToItem(matchingLineIndices[prev]) }
                                 },
-                                modifier = Modifier.size(34.dp)
+                                modifier = Modifier.defaultMinSize(48.dp, 48.dp)
                             ) {
                                 Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous Match", tint = AdfTextPrimary)
                             }
@@ -275,7 +281,7 @@ fun TxtViewerScreen(
                                     currentMatchPtr = next
                                     scope.launch { listState.animateScrollToItem(matchingLineIndices[next]) }
                                 },
-                                modifier = Modifier.size(34.dp)
+                                modifier = Modifier.defaultMinSize(48.dp, 48.dp)
                             ) {
                                 Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next Match", tint = AdfTextPrimary)
                             }

@@ -12,9 +12,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         DocumentEntity::class,
         AnnotationEntity::class,
         SignatureEntity::class,
-        BookmarkEntity::class
+        BookmarkEntity::class,
+        VaultDocumentEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class PdfDatabase : RoomDatabase() {
@@ -53,6 +54,29 @@ abstract class PdfDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS vault_documents (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        title TEXT NOT NULL,
+                        encryptedFilePath TEXT NOT NULL,
+                        encryptedThumbPath TEXT NOT NULL,
+                        originalFileSizeBytes INTEGER NOT NULL,
+                        pageCount INTEGER NOT NULL,
+                        folderCategory TEXT NOT NULL,
+                        author TEXT NOT NULL,
+                        subject TEXT NOT NULL,
+                        keywords TEXT NOT NULL,
+                        addedTimestamp INTEGER NOT NULL,
+                        lastAccessedTimestamp INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): PdfDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -60,7 +84,7 @@ abstract class PdfDatabase : RoomDatabase() {
                     PdfDatabase::class.java,
                     "pdf_aio.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                 INSTANCE = instance
                 instance

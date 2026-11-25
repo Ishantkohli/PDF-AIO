@@ -11,7 +11,10 @@ import java.util.Locale
 class TtsManager(context: Context) : TextToSpeech.OnInitListener {
 
     private var tts: TextToSpeech? = TextToSpeech(context.applicationContext, this)
+    @Volatile
     private var isInitialized = false
+    @Volatile
+    private var pendingUtterance: String? = null
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
@@ -24,9 +27,12 @@ class TtsManager(context: Context) : TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale.getDefault()
-            isInitialized = true
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            val engine = tts ?: return
+            val langResult = engine.setLanguage(Locale.getDefault())
+            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.setLanguage(Locale.US)
+            }
+            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     _isPlaying.value = true
                 }
@@ -35,22 +41,40 @@ class TtsManager(context: Context) : TextToSpeech.OnInitListener {
                     _isPlaying.value = false
                 }
 
+                @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
                     _isPlaying.value = false
                 }
+
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    _isPlaying.value = false
+                }
             })
+            isInitialized = true
+            val queued = pendingUtterance
+            pendingUtterance = null
+            if (!queued.isNullOrBlank()) {
+                speak(queued)
+            }
         }
     }
 
     fun speak(text: String) {
-        if (!isInitialized || text.isBlank()) return
+        if (text.isBlank()) return
+        if (!isInitialized) {
+            pendingUtterance = text
+            _currentSentence.value = text.take(120)
+            return
+        }
+        pendingUtterance = null
         _currentSentence.value = text.take(120)
         tts?.setSpeechRate(_playbackSpeed.value)
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "PDF_READ_ALOUD")
-        _isPlaying.value = true
+        val res = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "PDF_READ_ALOUD")
+        _isPlaying.value = (res == TextToSpeech.SUCCESS)
     }
 
     fun stop() {
+        pendingUtterance = null
         tts?.stop()
         _isPlaying.value = false
         _currentSentence.value = ""
@@ -62,6 +86,10 @@ class TtsManager(context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun shutdown() {
+        pendingUtterance = null
+        isInitialized = false
+        _isPlaying.value = false
+        _currentSentence.value = ""
         tts?.stop()
         tts?.shutdown()
         tts = null

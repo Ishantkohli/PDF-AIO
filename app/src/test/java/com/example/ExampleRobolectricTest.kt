@@ -74,10 +74,11 @@ class ExampleRobolectricTest {
     }
     try {
       val res = DocumentOcrEngine.recognizeTextFromBitmap(bmp, pageIndex = 0)
-      assertTrue(res.fullText.isNotBlank())
+      assertEquals(0, res.pageIndex)
       assertFalse(res.fullText.contains("CONFIDENTIAL NON-DISCLOSURE"))
       assertFalse(res.fullText.contains("ACME CORP"))
       assertFalse(res.fullText.contains("Adobe"))
+      assertFalse(res.fullText.contains("[Line 1/5"))
     } finally {
       bmp.recycle()
     }

@@ -75,7 +75,7 @@ object ShareCoordinator {
                 ShareOption.PDF_ORIGINAL_NAME -> {
                     val fileName = "$cleanBaseName.pdf"
                     val stagedFile = File(stagingDir, fileName)
-                    val ok = writePdfForShare(sourceFile, stagedFile, annotations, activeWatermark)
+                    val ok = writePdfForShare(context, sourceFile, stagedFile, annotations, activeWatermark)
                     if (!ok || !stagedFile.exists() || stagedFile.length() == 0L) {
                         return@withContext Result.failure(IllegalStateException("Failed to prepare PDF for sharing."))
                     }
@@ -89,7 +89,7 @@ object ShareCoordinator {
                     }
                     val valid = validation as StorageRenameCoordinator.ValidationResult.Valid
                     val stagedFile = File(stagingDir, valid.fullFileName)
-                    val ok = writePdfForShare(sourceFile, stagedFile, annotations, activeWatermark)
+                    val ok = writePdfForShare(context, sourceFile, stagedFile, annotations, activeWatermark)
                     if (!ok || !stagedFile.exists() || stagedFile.length() == 0L) {
                         return@withContext Result.failure(IllegalStateException("Failed to prepare custom-named PDF for sharing."))
                     }
@@ -171,6 +171,7 @@ object ShareCoordinator {
     }
 
     private suspend fun writePdfForShare(
+        context: Context,
         sourceFile: File,
         stagedFile: File,
         annotations: List<AnnotationEntity>,
@@ -190,18 +191,18 @@ object ShareCoordinator {
         }
 
         if (hasAnnotations && !hasWatermark) {
-            return PdfExportEngine.exportAnnotatedPdf(sourceFile, annotations, stagedFile)
+            return PdfExportEngine.exportAnnotatedPdf(context, sourceFile, annotations, stagedFile)
         }
 
         if (!hasAnnotations && hasWatermark) {
-            return DocumentConverterEngine.stampWatermarkOnPdf(sourceFile, stagedFile, activeWatermark!!)
+            return DocumentConverterEngine.stampWatermarkOnPdf(sourceFile, stagedFile, activeWatermark!!, context)
         }
 
         val tempAnnotated = File(stagedFile.parentFile, ".tmp_annotated.pdf")
         return try {
-            val annOk = PdfExportEngine.exportAnnotatedPdf(sourceFile, annotations, tempAnnotated)
+            val annOk = PdfExportEngine.exportAnnotatedPdf(context, sourceFile, annotations, tempAnnotated)
             if (!annOk) return false
-            DocumentConverterEngine.stampWatermarkOnPdf(tempAnnotated, stagedFile, activeWatermark!!)
+            DocumentConverterEngine.stampWatermarkOnPdf(tempAnnotated, stagedFile, activeWatermark!!, context)
         } finally {
             tempAnnotated.delete()
         }

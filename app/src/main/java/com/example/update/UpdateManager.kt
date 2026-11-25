@@ -58,15 +58,25 @@ object UpdateManager {
         return prefs.getString(KEY_REPO, DEFAULT_GITHUB_REPO) ?: DEFAULT_GITHUB_REPO
     }
 
+    private val GITHUB_SLUG_REGEX = Regex("^[A-Za-z0-9._-]{1,100}$")
+
+    fun isValidGithubSlug(value: String): Boolean = GITHUB_SLUG_REGEX.matches(value.trim())
+
     /**
-     * Save updated repository coordinates.
+     * Save updated repository coordinates after validation.
      */
-    fun setGithubRepo(context: Context, owner: String, repo: String) {
+    fun setGithubRepo(context: Context, owner: String, repo: String): Boolean {
+        val cleanOwner = owner.trim()
+        val cleanRepo = repo.trim()
+        if (!isValidGithubSlug(cleanOwner) || !isValidGithubSlug(cleanRepo)) {
+            return false
+        }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit()
-            .putString(KEY_OWNER, owner.trim())
-            .putString(KEY_REPO, repo.trim())
+            .putString(KEY_OWNER, cleanOwner)
+            .putString(KEY_REPO, cleanRepo)
             .apply()
+        return true
     }
 
     /**
@@ -78,8 +88,11 @@ object UpdateManager {
         customRepo: String? = null
     ): Result<AppReleaseInfo?> = withContext(Dispatchers.IO) {
         try {
-            val owner = customOwner ?: getGithubOwner(context)
-            val repo = customRepo ?: getGithubRepo(context)
+            val owner = (customOwner ?: getGithubOwner(context)).trim()
+            val repo = (customRepo ?: getGithubRepo(context)).trim()
+            if (!isValidGithubSlug(owner) || !isValidGithubSlug(repo)) {
+                return@withContext Result.failure(IllegalArgumentException("Invalid GitHub repository owner or name"))
+            }
             val apiUrl = "https://api.github.com/repos/$owner/$repo/releases/latest"
 
             Log.d(TAG, "Checking update at: $apiUrl")
@@ -123,8 +136,9 @@ object UpdateManager {
             for (i in 0 until assetsArray.length()) {
                 val asset = assetsArray.getJSONObject(i)
                 val assetName = asset.optString("name", "")
-                if (assetName.endsWith(".apk", ignoreCase = true)) {
-                    apkDownloadUrl = asset.optString("browser_download_url")
+                val assetUrl = asset.optString("browser_download_url", "")
+                if (assetName.endsWith(".apk", ignoreCase = true) && assetUrl.startsWith("https://", ignoreCase = true)) {
+                    apkDownloadUrl = assetUrl
                     apkFileName = assetName
                     apkSize = asset.optLong("size", 0L)
                     break
@@ -136,8 +150,8 @@ object UpdateManager {
             prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
 
             if (apkDownloadUrl.isNullOrEmpty()) {
-                Log.i(TAG, "Latest release tag $tagName found, but no attached .apk asset was found.")
-                return@withContext Result.failure(Exception("Release $tagName exists on GitHub, but no .apk asset is attached yet."))
+                Log.i(TAG, "Latest release tag $tagName found, but no attached HTTPS .apk asset was found.")
+                return@withContext Result.failure(Exception("Release $tagName exists on GitHub, but no HTTPS .apk asset is attached yet."))
             }
 
             val currentVersion = BuildConfig.VERSION_NAME
@@ -164,8 +178,18 @@ object UpdateManager {
                     htmlUrl = htmlUrl
                 )
 
-                // Post system shade notification only for this user-initiated check (no recurring background alarm)
-                UpdateNotificationHelper.showUpdateNotification(context, releaseInfo)
+                // Post system shade notification only once per release tag (deduplicated across FCM & alarms)
+                if (UpdatePushCoordinator.shouldNotifyRelease(
+                        context = context,
+                        remoteVersion = releaseInfo.versionName,
+                        currentVersion = currentVersion,
+                        remoteCode = releaseInfo.versionCode,
+                        currentCode = currentCode
+                    )
+                ) {
+                    UpdateNotificationHelper.showUpdateNotification(context, releaseInfo)
+                    UpdatePushCoordinator.recordReleaseNotified(context, releaseInfo.versionName)
+                }
 
                 Result.success(releaseInfo)
             } else {
@@ -342,6 +366,9 @@ object UpdateManager {
             context.startActivity(installIntent)
             Log.d(TAG, "System package installer intent dispatched successfully for ${apkFile.name}")
             return true
+        } catch (e: android.content.ActivityNotFoundException) {
+            Log.e(TAG, "No system package installer available: ${e.message}", e)
+            return false
         } catch (e: Exception) {
             Log.e(TAG, "Failed to launch package installer: ${e.message}", e)
             return false

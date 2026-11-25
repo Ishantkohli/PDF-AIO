@@ -68,13 +68,23 @@ object PdfExportEngine {
      * Inspects page count of a PDF file specified by Uri
      */
     fun getPdfPageCountFromUri(context: Context, uri: Uri): Int {
-        return try {
+        try {
             context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
-                    renderer.pageCount
+                    return renderer.pageCount
+                }
+            }
+        } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
+        }
+        return try {
+            PdfBoxInitializer.ensureInitialized(context)
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                com.tom_roush.pdfbox.pdmodel.PDDocument.load(stream).use { doc ->
+                    doc.numberOfPages.coerceAtLeast(1)
                 }
             } ?: 1
-        } catch (e: Exception) {
+        } catch (_: Throwable) {
             1
         }
     }
@@ -130,10 +140,16 @@ object PdfExportEngine {
                 }
             }
 
+            if (totalPages == 0) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+                return@withContext false
+            }
+
             FileOutputStream(outputFile).use { fos -> newDoc.writeTo(fos) }
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             e.printStackTrace()
+            runCatching { if (outputFile.exists()) outputFile.delete() }
             false
         } finally {
             try { newDoc.close() } catch (ignored: Exception) {}
@@ -229,14 +245,40 @@ object PdfExportEngine {
                 onProgress(index + 1, totalFiles)
             }
 
+            if (totalMergedPages == 0) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+                return@withContext false
+            }
+
             FileOutputStream(outputFile).use { fos -> newDoc.writeTo(fos) }
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             e.printStackTrace()
+            runCatching { if (outputFile.exists()) outputFile.delete() }
             false
         } finally {
             try { newDoc.close() } catch (ignored: Exception) {}
         }
+    }
+
+    suspend fun exportAnnotatedPdf(
+        context: Context,
+        sourceFile: File,
+        annotations: List<AnnotationEntity>,
+        outputFile: File,
+        flattenToBitmap: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!flattenToBitmap) {
+            val vectorOk = PdfBoxVectorEngine.exportAnnotatedPdfVector(
+                context = context,
+                sourceFile = sourceFile,
+                annotations = annotations,
+                outputFile = outputFile,
+                bakeAsVisualContentOnly = false
+            )
+            if (vectorOk) return@withContext true
+        }
+        exportAnnotatedPdf(sourceFile, annotations, outputFile)
     }
 
     suspend fun exportAnnotatedPdf(
@@ -253,6 +295,11 @@ object PdfExportEngine {
             renderer = PdfRenderer(pfd)
             val pageCount = renderer.pageCount
 
+            if (pageCount <= 0) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+                return@withContext false
+            }
+
             for (pageIdx in 0 until pageCount) {
                 val page = renderer.openPage(pageIdx)
                 val width = page.width
@@ -261,9 +308,12 @@ object PdfExportEngine {
                 // Render background page cleanly with white backing and OOM-safe scale
                 val scale = if (maxOf(width, height) > 1600) 1 else 2
                 val pageBitmap = Bitmap.createBitmap(width * scale, height * scale, Bitmap.Config.ARGB_8888)
-                pageBitmap.eraseColor(Color.WHITE)
-                page.render(pageBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                page.close()
+                try {
+                    pageBitmap.eraseColor(Color.WHITE)
+                    page.render(pageBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                } finally {
+                    try { page.close() } catch (_: Exception) {}
+                }
 
                 val pageInfo = PdfDocument.PageInfo.Builder(width, height, pageIdx + 1).create()
                 val docPage = newDoc.startPage(pageInfo)
@@ -285,8 +335,9 @@ object PdfExportEngine {
                 newDoc.writeTo(fos)
             }
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             e.printStackTrace()
+            runCatching { if (outputFile.exists()) outputFile.delete() }
             false
         } finally {
             try { newDoc.close() } catch (ignored: Exception) {}
@@ -417,8 +468,17 @@ object PdfExportEngine {
     suspend fun organizePagesWithRotations(
         sourceFile: File,
         orderedPages: List<Pair<Int, Int>>, // Pairs of (originalPageIndex, rotationDegrees)
-        outputFile: File
+        outputFile: File,
+        context: Context? = null
     ): Boolean = withContext(Dispatchers.IO) {
+        if (context != null) {
+            val slots = orderedPages.map { (idx, rot) ->
+                PageSlotSpec(originalIndex = idx, rotationDegrees = rot)
+            }
+            if (PdfBoxVectorEngine.organizeSlotsVector(context, sourceFile, slots, outputFile)) {
+                return@withContext true
+            }
+        }
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
         val newDoc = PdfDocument()
@@ -499,10 +559,16 @@ object PdfExportEngine {
                 newDoc.finishPage(newPage)
             }
 
+            if (newPageNum <= 1) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+                return@withContext false
+            }
+
             FileOutputStream(outputFile).use { fos -> newDoc.writeTo(fos) }
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             e.printStackTrace()
+            runCatching { if (outputFile.exists()) outputFile.delete() }
             false
         } finally {
             try { newDoc.close() } catch (ignored: Exception) {}
@@ -533,6 +599,9 @@ object PdfExportEngine {
         outputFile: File
     ): Boolean = withContext(Dispatchers.IO) {
         if (slots.isEmpty()) return@withContext false
+        if (PdfBoxVectorEngine.organizeSlotsVector(context, sourceFile, slots, outputFile)) {
+            return@withContext true
+        }
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
         val newDoc = PdfDocument()
@@ -692,10 +761,16 @@ object PdfExportEngine {
                 newDoc.finishPage(newPage)
             }
 
+            if (newPageNum <= 1) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+                return@withContext false
+            }
+
             FileOutputStream(outputFile).use { fos -> newDoc.writeTo(fos) }
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             e.printStackTrace()
+            runCatching { if (outputFile.exists()) outputFile.delete() }
             false
         } finally {
             try { newDoc.close() } catch (_: Exception) {}
@@ -787,9 +862,10 @@ object PdfExportEngine {
         // Reject obviously invalid/corrupted non-PDF files cleanly without launching PdfRenderer
         val hasPdfHeader = runCatching {
             if (sourceFile.length() < 8L) return@runCatching false
-            val buf = ByteArray(5)
-            sourceFile.inputStream().use { it.read(buf) }
-            String(buf, Charsets.US_ASCII) == "%PDF-"
+            val buf = ByteArray(1024)
+            val bytesRead = sourceFile.inputStream().use { it.read(buf) }
+            if (bytesRead < 5) return@runCatching false
+            com.example.data.local.DocumentSignatureValidator.hasPdfSignatureInHeader(buf.copyOf(bytesRead))
         }.getOrDefault(false)
         if (!hasPdfHeader) return@withContext emptyList()
 
@@ -1014,9 +1090,66 @@ object PdfExportEngine {
                     canvas.drawRoundRect(stampRect, 6f, 6f, stampPaint)
                     canvas.drawText(ann.textContent, x - 48f, y + 5f, stampText)
                 }
+                "RECTANGLE" -> {
+                    val left = ann.posX * pageWidth
+                    val top = ann.posY * pageHeight
+                    val right = (ann.posX + ann.width.coerceAtLeast(0.03f)).coerceAtMost(1f) * pageWidth
+                    val bottom = (ann.posY + ann.height.coerceAtLeast(0.03f)).coerceAtMost(1f) * pageHeight
+                    val rectPaint = Paint().apply {
+                        color = ann.colorHex.toInt()
+                        strokeWidth = ann.strokeWidth.coerceAtLeast(1.8f)
+                        style = Paint.Style.STROKE
+                        isAntiAlias = true
+                        alpha = clampedAlpha
+                    }
+                    canvas.drawRect(RectF(left, top, right, bottom), rectPaint)
+                }
+                "CIRCLE" -> {
+                    val left = ann.posX * pageWidth
+                    val top = ann.posY * pageHeight
+                    val right = (ann.posX + ann.width.coerceAtLeast(0.03f)).coerceAtMost(1f) * pageWidth
+                    val bottom = (ann.posY + ann.height.coerceAtLeast(0.03f)).coerceAtMost(1f) * pageHeight
+                    val ovalPaint = Paint().apply {
+                        color = ann.colorHex.toInt()
+                        strokeWidth = ann.strokeWidth.coerceAtLeast(1.8f)
+                        style = Paint.Style.STROKE
+                        isAntiAlias = true
+                        alpha = clampedAlpha
+                    }
+                    canvas.drawOval(RectF(left, top, right, bottom), ovalPaint)
+                }
+                "ARROW" -> {
+                    val x1 = ann.posX * pageWidth
+                    val y1 = ann.posY * pageHeight
+                    val x2 = (ann.posX + ann.width).coerceIn(0f, 1f) * pageWidth
+                    val y2 = (ann.posY + ann.height).coerceIn(0f, 1f) * pageHeight
+                    val arrowPaint = Paint().apply {
+                        color = ann.colorHex.toInt()
+                        strokeWidth = ann.strokeWidth.coerceAtLeast(2f)
+                        style = Paint.Style.STROKE
+                        strokeCap = Paint.Cap.ROUND
+                        strokeJoin = Paint.Join.ROUND
+                        isAntiAlias = true
+                        alpha = clampedAlpha
+                    }
+                    canvas.drawLine(x1, y1, x2, y2, arrowPaint)
+                    val angle = kotlin.math.atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
+                    val headLen = 12f + ann.strokeWidth * 1.4f
+                    val wing = Math.toRadians(28.0)
+                    val wx1 = x2 - (headLen * kotlin.math.cos(angle - wing)).toFloat()
+                    val wy1 = y2 - (headLen * kotlin.math.sin(angle - wing)).toFloat()
+                    val wx2 = x2 - (headLen * kotlin.math.cos(angle + wing)).toFloat()
+                    val wy2 = y2 - (headLen * kotlin.math.sin(angle + wing)).toFloat()
+                    canvas.drawLine(wx1, wy1, x2, y2, arrowPaint)
+                    canvas.drawLine(x2, y2, wx2, wy2, arrowPaint)
+                }
                 "SIGNATURE", "TYPED_SIGNATURE" -> {
                     val x = ann.posX * pageWidth
                     val y = ann.posY * pageHeight
+                    val meta = PdfBoxVectorEngine.parseSignatureMetadata(ann.extraData)
+                    val captionParts = listOf(meta.printedName.trim(), meta.dateStamp.trim()).filter { it.isNotBlank() }
+                    val captionText = captionParts.joinToString(" • ")
+
                     if (ann.textContent.isNotBlank()) {
                         val sigPaint = Paint().apply {
                             color = ann.colorHex.toInt()
@@ -1025,6 +1158,13 @@ object PdfExportEngine {
                             isFakeBoldText = true
                             typeface = android.graphics.Typeface.create("cursive", android.graphics.Typeface.ITALIC)
                         }
+                        val textWidth = sigPaint.measureText(ann.textContent)
+                        val pivotX = x + textWidth * 0.5f
+                        val pivotY = y - sigPaint.textSize * 0.3f
+                        canvas.save()
+                        if (meta.rotationDegrees != 0f) {
+                            canvas.rotate(meta.rotationDegrees, pivotX, pivotY)
+                        }
                         canvas.drawText(ann.textContent, x, y, sigPaint)
                         val linePaint = Paint().apply {
                             color = ann.colorHex.toInt()
@@ -1032,12 +1172,20 @@ object PdfExportEngine {
                             style = Paint.Style.STROKE
                             isAntiAlias = true
                         }
-                        val textWidth = sigPaint.measureText(ann.textContent)
                         val flourishPath = android.graphics.Path().apply {
                             moveTo(x - 6f, y + 6f)
                             quadTo(x + textWidth * 0.55f, y + 14f, x + textWidth + 14f, y + 4f)
                         }
                         canvas.drawPath(flourishPath, linePaint)
+                        if (captionText.isNotBlank()) {
+                            val capPaint = Paint().apply {
+                                color = Color.rgb(51, 65, 85)
+                                textSize = 9.5f
+                                isAntiAlias = true
+                            }
+                            canvas.drawText(captionText, x, y + 22f, capPaint)
+                        }
+                        canvas.restore()
                     } else if (ann.pointsJson.isNotBlank()) {
                         val sigW = (if (ann.width > 0.05f) ann.width else 0.30f) * pageWidth
                         val sigH = (if (ann.height > 0.03f) ann.height else 0.12f) * pageHeight
@@ -1048,6 +1196,10 @@ object PdfExportEngine {
                             strokeCap = Paint.Cap.ROUND
                             strokeJoin = Paint.Join.ROUND
                             isAntiAlias = true
+                        }
+                        canvas.save()
+                        if (meta.rotationDegrees != 0f) {
+                            canvas.rotate(meta.rotationDegrees, x + sigW * 0.5f, y + sigH * 0.5f)
                         }
                         try {
                             val strokes = JSONArray(ann.pointsJson)
@@ -1065,6 +1217,15 @@ object PdfExportEngine {
                         } catch (e: Exception) {
                             e.printStackTrace()
                         }
+                        if (captionText.isNotBlank()) {
+                            val capPaint = Paint().apply {
+                                color = Color.rgb(51, 65, 85)
+                                textSize = 9.5f
+                                isAntiAlias = true
+                            }
+                            canvas.drawText(captionText, x, y + sigH + 14f, capPaint)
+                        }
+                        canvas.restore()
                     }
                 }
                 "TEXT_BOX" -> {

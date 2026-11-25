@@ -13,6 +13,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -25,6 +27,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -294,7 +297,7 @@ fun WidgetStudioCard(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     // Animated Scanning Laser Line
-                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                    Canvas(modifier = Modifier.fillMaxSize().clearAndSetSemantics {}) {
                                         val yPos = size.height * laserOffset
                                         drawLine(
                                             color = AdfElectricCyan,
@@ -305,7 +308,7 @@ fun WidgetStudioCard(
                                     }
 
                                     // Reticle corner brackets
-                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                    Canvas(modifier = Modifier.fillMaxSize().clearAndSetSemantics {}) {
                                         val w = size.width
                                         val h = size.height
                                         val arm = 24f
@@ -350,7 +353,8 @@ fun WidgetStudioCard(
                                                 Toast.makeText(context, if (isFlashSimulated) "Torch Flash ON" else "Torch Flash OFF", Toast.LENGTH_SHORT).show()
                                             },
                                             modifier = Modifier
-                                                .size(36.dp)
+                                                .minimumInteractiveComponentSize()
+                                                .size(40.dp)
                                                 .clip(CircleShape)
                                                 .background(if (isFlashSimulated) AdfAmber.copy(alpha = 0.3f) else Color(0x33FFFFFF))
                                         ) {
@@ -494,7 +498,7 @@ fun WidgetStudioCard(
                                     }
 
                                     // Transfer Arrow
-                                    Icon(Icons.Default.ArrowForward, contentDescription = null, tint = AdfEmerald, modifier = Modifier.size(24.dp))
+                                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = AdfEmerald, modifier = Modifier.size(24.dp))
 
                                     // DOCX Badge
                                     Surface(shape = RoundedCornerShape(8.dp), color = AdfEmerald.copy(alpha = 0.2f)) {
@@ -539,13 +543,13 @@ fun WidgetStudioCard(
                                     // DOCX Badge
                                     Surface(shape = RoundedCornerShape(8.dp), color = Color(0xFF60A5FA).copy(alpha = 0.2f)) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(8.dp)) {
-                                            Icon(Icons.Default.Article, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(24.dp))
+                                            Icon(Icons.AutoMirrored.Filled.Article, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(24.dp))
                                             Text("REPORT.DOCX", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = Color(0xFF60A5FA))
                                         }
                                     }
 
                                     // Transfer Arrow
-                                    Icon(Icons.Default.ArrowForward, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(24.dp))
+                                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = Color(0xFF60A5FA), modifier = Modifier.size(24.dp))
 
                                     // PDF Badge
                                     Surface(shape = RoundedCornerShape(8.dp), color = AdfCoral.copy(alpha = 0.2f)) {

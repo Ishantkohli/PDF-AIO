@@ -8,11 +8,13 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.Xml
+import com.example.data.scan.DocumentOcrEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
 import java.io.*
 import java.util.zip.*
+import javax.xml.parsers.DocumentBuilderFactory
 
 /**
  * High-performance Document Conversion Engine
@@ -37,7 +39,9 @@ object DocumentConverterEngine {
         val isTiledPattern: Boolean = false,
         val applyToAllPages: Boolean = true,
         val imagePath: String? = null,
-        val imageScale: Float = 0.35f
+        val imageScale: Float = 0.35f,
+        val pageRangeSpec: String = "",
+        val positionPreset: String = "CENTER"
     )
 
     enum class ImageFitMode {
@@ -79,14 +83,25 @@ object DocumentConverterEngine {
             for (pageIdx in pagesToRender) {
                 if (pageIdx < 0 || pageIdx >= totalPages) continue
                 val page = renderer.openPage(pageIdx)
-                val targetW = (page.width * dpiScale).coerceAtLeast(1)
-                val targetH = (page.height * dpiScale).coerceAtLeast(1)
-
-                val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(bitmap)
-                canvas.drawColor(Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                page.close()
+                val targetW: Int
+                val targetH: Int
+                val bitmap: Bitmap
+                try {
+                    val rawW = (page.width * dpiScale).coerceAtLeast(1)
+                    val rawH = (page.height * dpiScale).coerceAtLeast(1)
+                    val maxDim = 4096
+                    val downscale = if (rawW > maxDim || rawH > maxDim) {
+                        minOf(maxDim.toFloat() / rawW, maxDim.toFloat() / rawH)
+                    } else 1f
+                    targetW = (rawW * downscale).toInt().coerceAtLeast(1)
+                    targetH = (rawH * downscale).toInt().coerceAtLeast(1)
+                    bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(bitmap)
+                    canvas.drawColor(Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                } finally {
+                    try { page.close() } catch (_: Exception) {}
+                }
 
                 val outFile = File(exportDir, "${pdfFile.nameWithoutExtension}_page_${pageIdx + 1}.$ext")
                 FileOutputStream(outFile).use { fos ->
@@ -96,11 +111,14 @@ object DocumentConverterEngine {
                 bitmap.recycle()
                 outputFiles.add(outFile)
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "Error converting PDF to images", e)
         } finally {
             try { renderer?.close() } catch (ignored: Exception) {}
             try { pfd?.close() } catch (ignored: Exception) {}
+            if (outputFiles.isEmpty()) {
+                runCatching { exportDir.deleteRecursively() }
+            }
         }
         outputFiles
     }
@@ -240,15 +258,16 @@ object DocumentConverterEngine {
         outputFile: File,
         docTitle: String = "Word Document"
     ): Boolean = withContext(Dispatchers.IO) {
+        val tempWordFile = File(context.cacheDir, "temp_word_${System.currentTimeMillis()}.bin")
         try {
             val paragraphs = mutableListOf<WordParagraph>()
             val inputStream = context.contentResolver.openInputStream(wordUri) ?: return@withContext false
 
-            val tempWordFile = File(context.cacheDir, "temp_word_${System.currentTimeMillis()}.bin")
-            FileOutputStream(tempWordFile).use { fos ->
-                inputStream.copyTo(fos)
+            inputStream.use { src ->
+                FileOutputStream(tempWordFile).use { fos ->
+                    src.copyTo(fos)
+                }
             }
-            inputStream.close()
 
             val isDocx = try {
                 ZipFile(tempWordFile).use { zip -> zip.getEntry("word/document.xml") != null }
@@ -262,8 +281,6 @@ object DocumentConverterEngine {
                 paragraphs.addAll(parseLegacyDocFile(tempWordFile))
             }
 
-            tempWordFile.delete()
-
             if (paragraphs.isEmpty()) {
                 paragraphs.add(WordParagraph(text = docTitle, isHeading = true, headingLevel = 1))
                 paragraphs.add(WordParagraph(text = "This document was converted from a Word processing file."))
@@ -273,7 +290,10 @@ object DocumentConverterEngine {
             true
         } catch (e: Exception) {
             Log.e(TAG, "Error converting Word to PDF", e)
+            runCatching { if (outputFile.exists()) outputFile.delete() }
             false
+        } finally {
+            runCatching { if (tempWordFile.exists()) tempWordFile.delete() }
         }
     }
 
@@ -406,120 +426,128 @@ object DocumentConverterEngine {
         docTitle: String
     ) {
         val doc = PdfDocument()
-        val pageW = 595
-        val pageH = 842
-        val margin = 54f
-        val contentW = pageW - (margin * 2)
+        try {
+            val pageW = 595
+            val pageH = 842
+            val margin = 54f
+            val contentW = pageW - (margin * 2)
 
-        val titlePaint = Paint().apply {
-            color = Color.rgb(20, 20, 25)
-            textSize = 18f
-            isFakeBoldText = true
-            isAntiAlias = true
-        }
-        val heading1Paint = Paint().apply {
-            color = Color.rgb(220, 38, 38)
-            textSize = 14.5f
-            isFakeBoldText = true
-            isAntiAlias = true
-        }
-        val heading2Paint = Paint().apply {
-            color = Color.rgb(30, 41, 59)
-            textSize = 12.5f
-            isFakeBoldText = true
-            isAntiAlias = true
-        }
-        val bodyPaint = Paint().apply {
-            color = Color.rgb(51, 65, 85)
-            textSize = 10f
-            isAntiAlias = true
-        }
-        val bodyBoldPaint = Paint().apply {
-            color = Color.rgb(30, 41, 59)
-            textSize = 10f
-            isFakeBoldText = true
-            isAntiAlias = true
-        }
-        val footerPaint = Paint().apply {
-            color = Color.rgb(148, 163, 184)
-            textSize = 8.5f
-            isAntiAlias = true
-        }
-        val linePaint = Paint().apply {
-            color = Color.rgb(226, 232, 240)
-            strokeWidth = 1f
-            isAntiAlias = true
-        }
-
-        var pageNumber = 1
-        var currentPageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageNumber).create()
-        var currentPage = doc.startPage(currentPageInfo)
-        var canvas = currentPage.canvas
-        var cursorY = margin + 20f
-
-        fun startNewPage() {
-            canvas.drawText("Page $pageNumber", pageW - margin - 40f, pageH - 24f, footerPaint)
-            doc.finishPage(currentPage)
-            pageNumber++
-            currentPageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageNumber).create()
-            currentPage = doc.startPage(currentPageInfo)
-            canvas = currentPage.canvas
-            cursorY = margin + 20f
-        }
-
-        canvas.drawText(docTitle.replace("_", " ").take(65), margin, cursorY, titlePaint)
-        cursorY += 12f
-        canvas.drawLine(margin, cursorY, pageW - margin, cursorY, linePaint)
-        cursorY += 22f
-
-        for (p in paragraphs) {
-            val paint = when {
-                p.isHeading && p.headingLevel == 1 -> heading1Paint
-                p.isHeading -> heading2Paint
-                p.isBold -> bodyBoldPaint
-                else -> bodyPaint
+            val titlePaint = Paint().apply {
+                color = Color.rgb(20, 20, 25)
+                textSize = 18f
+                isFakeBoldText = true
+                isAntiAlias = true
+            }
+            val heading1Paint = Paint().apply {
+                color = Color.rgb(220, 38, 38)
+                textSize = 14.5f
+                isFakeBoldText = true
+                isAntiAlias = true
+            }
+            val heading2Paint = Paint().apply {
+                color = Color.rgb(30, 41, 59)
+                textSize = 12.5f
+                isFakeBoldText = true
+                isAntiAlias = true
+            }
+            val bodyPaint = Paint().apply {
+                color = Color.rgb(51, 65, 85)
+                textSize = 10f
+                isAntiAlias = true
+            }
+            val bodyBoldPaint = Paint().apply {
+                color = Color.rgb(30, 41, 59)
+                textSize = 10f
+                isFakeBoldText = true
+                isAntiAlias = true
+            }
+            val footerPaint = Paint().apply {
+                color = Color.rgb(148, 163, 184)
+                textSize = 8.5f
+                isAntiAlias = true
+            }
+            val linePaint = Paint().apply {
+                color = Color.rgb(226, 232, 240)
+                strokeWidth = 1f
+                isAntiAlias = true
             }
 
-            val prefix = if (p.isBullet) "•  " else ""
-            val subLines = (prefix + p.text).replace("\r\n", "\n").replace('\r', '\n').split('\n')
+            var pageNumber = 1
+            var currentPageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageNumber).create()
+            var currentPage: PdfDocument.Page? = doc.startPage(currentPageInfo)
+            var canvas = currentPage!!.canvas
+            var cursorY = margin + 20f
 
-            for (subLine in subLines) {
-                val words = subLine.split(Regex("\\s+"))
-                var lineBuilder = StringBuilder()
+            fun startNewPage() {
+                canvas.drawText("Page $pageNumber", pageW - margin - 40f, pageH - 24f, footerPaint)
+                currentPage?.let { doc.finishPage(it) }
+                currentPage = null
+                pageNumber++
+                currentPageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageNumber).create()
+                currentPage = doc.startPage(currentPageInfo)
+                canvas = currentPage!!.canvas
+                cursorY = margin + 20f
+            }
 
-                for (word in words) {
-                    if (word.isEmpty()) continue
-                    val testLine = if (lineBuilder.isEmpty()) word else "$lineBuilder $word"
-                    val measuredW = paint.measureText(testLine)
+            try {
+                canvas.drawText(docTitle.replace("_", " ").take(65), margin, cursorY, titlePaint)
+                cursorY += 12f
+                canvas.drawLine(margin, cursorY, pageW - margin, cursorY, linePaint)
+                cursorY += 22f
 
-                    if (measuredW > contentW && lineBuilder.isNotEmpty()) {
-                        if (cursorY > pageH - margin - 30f) startNewPage()
-                        canvas.drawText(lineBuilder.toString(), margin, cursorY, paint)
-                        cursorY += paint.textSize * 1.45f
-                        lineBuilder = StringBuilder(word)
-                    } else {
-                        lineBuilder = StringBuilder(testLine)
+                for (p in paragraphs) {
+                    val paint = when {
+                        p.isHeading && p.headingLevel == 1 -> heading1Paint
+                        p.isHeading -> heading2Paint
+                        p.isBold -> bodyBoldPaint
+                        else -> bodyPaint
                     }
+
+                    val prefix = if (p.isBullet) "•  " else ""
+                    val subLines = (prefix + p.text).replace("\r\n", "\n").replace('\r', '\n').split('\n')
+
+                    for (subLine in subLines) {
+                        val words = subLine.split(Regex("\\s+"))
+                        var lineBuilder = StringBuilder()
+
+                        for (word in words) {
+                            if (word.isEmpty()) continue
+                            val testLine = if (lineBuilder.isEmpty()) word else "$lineBuilder $word"
+                            val measuredW = paint.measureText(testLine)
+
+                            if (measuredW > contentW && lineBuilder.isNotEmpty()) {
+                                if (cursorY > pageH - margin - 30f) startNewPage()
+                                canvas.drawText(lineBuilder.toString(), margin, cursorY, paint)
+                                cursorY += paint.textSize * 1.45f
+                                lineBuilder = StringBuilder(word)
+                            } else {
+                                lineBuilder = StringBuilder(testLine)
+                            }
+                        }
+
+                        if (lineBuilder.isNotEmpty()) {
+                            if (cursorY > pageH - margin - 30f) startNewPage()
+                            canvas.drawText(lineBuilder.toString(), margin, cursorY, paint)
+                            cursorY += (paint.textSize * 1.45f)
+                        } else {
+                            cursorY += paint.textSize * 0.7f
+                        }
+                    }
+                    cursorY += if (p.isHeading) 10f else 5f
                 }
 
-                if (lineBuilder.isNotEmpty()) {
-                    if (cursorY > pageH - margin - 30f) startNewPage()
-                    canvas.drawText(lineBuilder.toString(), margin, cursorY, paint)
-                    cursorY += (paint.textSize * 1.45f)
-                } else {
-                    cursorY += paint.textSize * 0.7f
-                }
+                canvas.drawText("Page $pageNumber", pageW - margin - 40f, pageH - 24f, footerPaint)
+            } finally {
+                currentPage?.let { runCatching { doc.finishPage(it) } }
+                currentPage = null
             }
-            cursorY += if (p.isHeading) 10f else 5f
-        }
 
-        canvas.drawText("Page $pageNumber", pageW - margin - 40f, pageH - 24f, footerPaint)
-        doc.finishPage(currentPage)
-
-        FileOutputStream(outputFile).use { fos ->
-            doc.writeTo(fos)
+            FileOutputStream(outputFile).use { fos ->
+                doc.writeTo(fos)
+            }
+        } finally {
+            runCatching { doc.close() }
         }
-        doc.close()
     }
 
     // ==========================================
@@ -528,10 +556,21 @@ object DocumentConverterEngine {
 
     private data class DocxPageContent(
         val pageNumber: Int,
-        val paragraphs: List<String>,
+        val blocks: List<PdfLayoutDocxExtractor.StructuredBlock> = emptyList(),
+        val paragraphs: List<String> = emptyList(),
         val renderedImageJpeg: ByteArray? = null,
         val imageWidthPx: Int = 0,
-        val imageHeightPx: Int = 0
+        val imageHeightPx: Int = 0,
+        val pageNote: String? = null
+    )
+
+    data class PdfToWordOutcome(
+        val success: Boolean,
+        val outputFile: File? = null,
+        val errorMessage: String? = null,
+        val conversionNote: String? = null,
+        val usedOcrPages: Int = 0,
+        val preservedImagePages: Int = 0
     )
 
     suspend fun convertPdfToWord(
@@ -539,103 +578,239 @@ object DocumentConverterEngine {
         pdfFile: File,
         outputDocxFile: File,
         docTitle: String = "Exported Document"
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): Boolean = convertPdfToWordDetailed(context, pdfFile, outputDocxFile, docTitle).success
+
+    suspend fun convertPdfToWordDetailed(
+        context: Context,
+        pdfFile: File,
+        outputDocxFile: File,
+        docTitle: String = "Exported Document"
+    ): PdfToWordOutcome = withContext(Dispatchers.IO) {
+        if (!pdfFile.exists() || pdfFile.length() == 0L) {
+            return@withContext PdfToWordOutcome(
+                success = false,
+                errorMessage = "Source PDF file is missing or empty."
+            )
+        }
+
+        // Primary extraction via verified Android PDFBox (layout-aware reading order, tables, RTL, password triage)
+        val layoutOutcome = PdfLayoutDocxExtractor.extractStructuredDocument(context, pdfFile)
+        val structuredPages = when (layoutOutcome) {
+            is PdfLayoutDocxExtractor.ExtractionOutcome.PasswordProtected -> {
+                return@withContext PdfToWordOutcome(
+                    success = false,
+                    errorMessage = layoutOutcome.message
+                )
+            }
+            is PdfLayoutDocxExtractor.ExtractionOutcome.CorruptOrUnreadable -> {
+                return@withContext PdfToWordOutcome(
+                    success = false,
+                    errorMessage = layoutOutcome.message
+                )
+            }
+            is PdfLayoutDocxExtractor.ExtractionOutcome.Success -> layoutOutcome.pages
+        }
+
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
         val docxPages = mutableListOf<DocxPageContent>()
+        var ocrPagesCount = 0
+        var preservedImagePagesCount = 0
 
         try {
-            val extractedPages = PdfTextExtractor.extractPages(pdfFile)
-            PdfBoxInitializer.ensureInitialized(context)
-            val pdfBoxPageCount = runCatching {
-                com.tom_roush.pdfbox.pdmodel.PDDocument.load(pdfFile).use { it.numberOfPages }
-            }.getOrNull()
-
-            val totalPdfPages = pdfBoxPageCount ?: run {
-                pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                renderer = PdfRenderer(pfd!!)
-                renderer!!.pageCount
-            }
-
-            val pdfBoxTextByPage = mutableMapOf<Int, List<String>>()
+            val streamFallbackPages by lazy { PdfTextExtractor.extractPages(pdfFile) }
+            val totalPdfPages = structuredPages.size
 
             for (pageIdx in 0 until totalPdfPages) {
                 val pageNum = pageIdx + 1
-                var textParas = extractedPages.getOrNull(pageIdx)?.paragraphs
-                    ?.map { PdfTextExtractor.sanitizeExtractedLine(it) }
-                    ?.filter { it.isNotBlank() }
-                    ?: emptyList()
+                val structured = structuredPages[pageIdx]
 
-                if (textParas.isEmpty()) {
-                    textParas = pdfBoxTextByPage.getOrPut(pageIdx) {
-                        extractParagraphsWithPdfBox(context, pdfFile, pageIdx)
-                    }
-                }
-
-                if (textParas.isNotEmpty()) {
+                if (structured.blocks.isNotEmpty()) {
                     docxPages.add(
                         DocxPageContent(
                             pageNumber = pageNum,
-                            paragraphs = textParas
+                            blocks = structured.blocks
                         )
                     )
+                    continue
+                }
+
+                // Secondary fallback ONLY if PDFBox yielded no glyph positions and stream extractor returns valid clean text
+                val fallbackParas = if (!structured.hasVectorCharacters) {
+                    streamFallbackPages.getOrNull(pageIdx)?.paragraphs
+                        ?.map { PdfTextExtractor.sanitizeExtractedLine(it) }
+                        ?.filter { it.isNotBlank() && PdfLayoutDocxExtractor.isCleanReadableText(it) }
+                        ?: emptyList()
                 } else {
-                    // Image/Scanned PDF page (no selectable text layer) -> render crisp JPEG page image into DOCX lazily
+                    emptyList()
+                }
+
+                if (fallbackParas.isNotEmpty()) {
+                    docxPages.add(
+                        DocxPageContent(
+                            pageNumber = pageNum,
+                            blocks = fallbackParas.map {
+                                PdfLayoutDocxExtractor.StructuredBlock.Paragraph(
+                                    text = it,
+                                    isHeading = false,
+                                    isRtl = PdfLayoutDocxExtractor.containsRtlScript(it)
+                                )
+                            }
+                        )
+                    )
+                    continue
+                }
+
+                // Genuinely image-only / scanned page -> render once and run offline bundled ML Kit OCR
+                val renderedBmp: Bitmap? = try {
                     if (renderer == null) {
                         if (pfd == null) {
                             pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
                         }
                         renderer = PdfRenderer(pfd!!)
                     }
-                    val page = renderer!!.openPage(pageIdx)
-                    val targetW = (page.width * 2).coerceIn(400, 1400)
-                    val scaleFactor = targetW.toFloat() / page.width.coerceAtLeast(1)
-                    val targetH = (page.height * scaleFactor).toInt().coerceAtLeast(1)
-
-                    val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(bitmap)
-                    canvas.drawColor(Color.WHITE)
-                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    page.close()
-
-                    val jpegOut = ByteArrayOutputStream()
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 88, jpegOut)
-                    bitmap.recycle()
-
-                    docxPages.add(
-                        DocxPageContent(
-                            pageNumber = pageNum,
-                            paragraphs = emptyList(),
-                            renderedImageJpeg = jpegOut.toByteArray(),
-                            imageWidthPx = targetW,
-                            imageHeightPx = targetH
-                        )
+                    if (pageIdx < renderer!!.pageCount) {
+                        val page = renderer!!.openPage(pageIdx)
+                        val targetW = (page.width * 2).coerceIn(600, 1600)
+                        val scaleFactor = targetW.toFloat() / page.width.coerceAtLeast(1)
+                        val targetH = (page.height * scaleFactor).toInt().coerceAtLeast(1)
+                        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                        val canvas = Canvas(bmp)
+                        canvas.drawColor(Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        page.close()
+                        bmp
+                    } else null
+                } catch (sec: SecurityException) {
+                    return@withContext PdfToWordOutcome(
+                        success = false,
+                        errorMessage = "PDF is restricted/encrypted and cannot be rendered for conversion."
                     )
+                }
+
+                if (renderedBmp != null) {
+                    val ocrResult = runCatching {
+                        DocumentOcrEngine.recognizeTextFromBitmap(renderedBmp, pageIdx)
+                    }.getOrNull()
+
+                    if (ocrResult != null && ocrResult.blocks.isNotEmpty()) {
+                        ocrPagesCount++
+                        val ocrParagraphBlocks = ocrResult.blocks.mapNotNull { blk ->
+                            val txt = blk.fullText.trim()
+                            if (txt.isBlank()) null
+                            else PdfLayoutDocxExtractor.StructuredBlock.Paragraph(
+                                text = txt,
+                                isHeading = false,
+                                isRtl = PdfLayoutDocxExtractor.containsRtlScript(txt)
+                            )
+                        }
+                        renderedBmp.recycle()
+                        docxPages.add(
+                            DocxPageContent(
+                                pageNumber = pageNum,
+                                blocks = ocrParagraphBlocks,
+                                pageNote = "Offline OCR (${ocrResult.detectedScriptHint}) • Linear text extracted; complex columns/tables are flattened."
+                            )
+                        )
+                    } else {
+                        preservedImagePagesCount++
+                        val jpegOut = ByteArrayOutputStream()
+                        renderedBmp.compress(Bitmap.CompressFormat.JPEG, 88, jpegOut)
+                        val wPx = renderedBmp.width
+                        val hPx = renderedBmp.height
+                        renderedBmp.recycle()
+
+                        docxPages.add(
+                            DocxPageContent(
+                                pageNumber = pageNum,
+                                blocks = emptyList(),
+                                renderedImageJpeg = jpegOut.toByteArray(),
+                                imageWidthPx = wPx,
+                                imageHeightPx = hPx,
+                                pageNote = "Scanned image preserved: offline OCR supports English, Hindi/Devanagari & CJK text; image-only Urdu or graphics remain embedded images."
+                            )
+                        )
+                    }
                 }
             }
         } catch (e: Throwable) {
             Log.e(TAG, "Error converting PDF to Word", e)
-            val fallbackPages = PdfTextExtractor.extractPages(pdfFile)
-            if (fallbackPages.isNotEmpty()) {
-                for (fp in fallbackPages) {
-                    docxPages.add(DocxPageContent(fp.pageNumber, fp.paragraphs))
-                }
-            }
+            return@withContext PdfToWordOutcome(
+                success = false,
+                errorMessage = "PDF to Word conversion failed: ${e.localizedMessage ?: "Unexpected error"}"
+            )
         } finally {
-            try { renderer?.close() } catch (ignored: Exception) {}
-            try { pfd?.close() } catch (ignored: Exception) {}
+            try { renderer?.close() } catch (_: Exception) {}
+            try { pfd?.close() } catch (_: Exception) {}
         }
 
         if (docxPages.isEmpty()) {
-            docxPages.add(
-                DocxPageContent(
-                    pageNumber = 1,
-                    paragraphs = listOf("No readable text content found in this PDF document.")
-                )
+            return@withContext PdfToWordOutcome(
+                success = false,
+                errorMessage = "No convertible pages found in this PDF document."
             )
         }
 
-        writeDocxFile(outputDocxFile, docTitle, docxPages)
+        val written = writeDocxFile(outputDocxFile, docTitle, docxPages)
+        if (!written || !validateDocxPackage(outputDocxFile)) {
+            outputDocxFile.delete()
+            return@withContext PdfToWordOutcome(
+                success = false,
+                errorMessage = "Generated DOCX failed structural OpenXML validation."
+            )
+        }
+
+        val note = when {
+            ocrPagesCount > 0 && preservedImagePagesCount > 0 ->
+                "Converted with offline OCR on $ocrPagesCount scanned page(s) and visual image preservation on $preservedImagePagesCount page(s)."
+            ocrPagesCount > 0 ->
+                "Converted $ocrPagesCount scanned page(s) via offline OCR (linear paragraphs; complex multi-column layouts may simplify)."
+            preservedImagePagesCount > 0 ->
+                "Preserved $preservedImagePagesCount scanned/non-Latin page(s) as embedded high-res images inside .docx."
+            else -> null
+        }
+
+        PdfToWordOutcome(
+            success = true,
+            outputFile = outputDocxFile,
+            conversionNote = note,
+            usedOcrPages = ocrPagesCount,
+            preservedImagePages = preservedImagePagesCount
+        )
+    }
+
+    /**
+     * Verifies that the exported .docx ZIP container and its core OpenXML parts parse as valid XML
+     * so files open cleanly in Microsoft Word, Google Docs, and LibreOffice Writer.
+     */
+    fun validateDocxPackage(docxFile: File): Boolean {
+        if (!docxFile.exists() || docxFile.length() < 200L) return false
+        return try {
+            ZipFile(docxFile).use { zip ->
+                val requiredXmlParts = listOf(
+                    "[Content_Types].xml",
+                    "_rels/.rels",
+                    "word/_rels/document.xml.rels",
+                    "word/styles.xml",
+                    "word/document.xml"
+                )
+                val factory = DocumentBuilderFactory.newInstance().apply {
+                    isNamespaceAware = true
+                }
+                for (part in requiredXmlParts) {
+                    val entry = zip.getEntry(part) ?: return false
+                    zip.getInputStream(entry).use { stream ->
+                        val builder = factory.newDocumentBuilder()
+                        val parsed = builder.parse(stream)
+                        if (parsed.documentElement == null) return false
+                    }
+                }
+                true
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "DOCX package validation failed", t)
+            false
+        }
     }
 
     private fun writeDocxFile(
@@ -672,7 +847,7 @@ object DocumentConverterEngine {
                 zos.write(rootRelsXml.toByteArray(Charsets.UTF_8))
                 zos.closeEntry()
 
-                // 3. Write page images (for scanned / image-only pages)
+                // 3. Write page images (for scanned / image-only / Urdu fallback pages)
                 var nextRelNum = 2
                 val pageRelIdMap = HashMap<Int, String>()
                 for (p in pages) {
@@ -702,7 +877,7 @@ object DocumentConverterEngine {
                 zos.write(docRelsBuilder.toString().toByteArray(Charsets.UTF_8))
                 zos.closeEntry()
 
-                // 5. word/styles.xml
+                // 5. word/styles.xml with cross-script font substitution (Latin, Devanagari/CS, EastAsia)
                 zos.putNextEntry(ZipEntry("word/styles.xml"))
                 val stylesXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -710,20 +885,36 @@ object DocumentConverterEngine {
         <w:name w:val="Normal"/>
         <w:pPr><w:spacing w:after="120" w:line="276" w:lineRule="auto"/></w:pPr>
         <w:rPr>
-            <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/>
+            <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Mangal" w:eastAsia="MS Mincho"/>
             <w:sz w:val="22"/>
+            <w:szCs w:val="22"/>
             <w:color w:val="1E293B"/>
         </w:rPr>
     </w:style>
     <w:style w:type="paragraph" w:styleId="Heading1">
         <w:name w:val="heading 1"/>
-        <w:pPr><w:spacing w:before="120" w:after="160"/></w:pPr>
+        <w:pPr><w:spacing w:before="160" w:after="140"/></w:pPr>
         <w:rPr>
-            <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>
+            <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Mangal" w:eastAsia="MS Mincho"/>
             <w:b/>
-            <w:sz w:val="32"/>
+            <w:bCs/>
+            <w:sz w:val="30"/>
+            <w:szCs w:val="30"/>
             <w:color w:val="0F172A"/>
         </w:rPr>
+    </w:style>
+    <w:style w:type="table" w:styleId="TableGrid">
+        <w:name w:val="Table Grid"/>
+        <w:tblPr>
+            <w:tblBorders>
+                <w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                <w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                <w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                <w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                <w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                <w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+            </w:tblBorders>
+        </w:tblPr>
     </w:style>
 </w:styles>"""
                 zos.write(stylesXml.toByteArray(Charsets.UTF_8))
@@ -753,20 +944,79 @@ object DocumentConverterEngine {
 """)
                     }
 
-                    for (para in pageContent.paragraphs) {
-                        val safePara = stripInvalidXmlChars(para)
-                        if (safePara.isNotBlank()) {
-                            val escaped = escapeXml(safePara)
-                            docBody.append("""        <w:p>
-            <w:r><w:t xml:space="preserve">$escaped</w:t></w:r>
+                    val blocksToWrite = if (pageContent.blocks.isNotEmpty()) {
+                        pageContent.blocks
+                    } else {
+                        pageContent.paragraphs.map {
+                            PdfLayoutDocxExtractor.StructuredBlock.Paragraph(
+                                text = it,
+                                isHeading = false,
+                                isRtl = PdfLayoutDocxExtractor.containsRtlScript(it)
+                            )
+                        }
+                    }
+
+                    for (blk in blocksToWrite) {
+                        when (blk) {
+                            is PdfLayoutDocxExtractor.StructuredBlock.Paragraph -> {
+                                val safePara = stripInvalidXmlChars(blk.text)
+                                if (safePara.isNotBlank()) {
+                                    val escaped = escapeXml(safePara)
+                                    val pStyleTag = if (blk.isHeading) "<w:pStyle w:val=\"Heading1\"/>" else ""
+                                    val bidiTag = if (blk.isRtl) "<w:bidi/>" else ""
+                                    val rPrTag = if (blk.isRtl) {
+                                        "<w:rPr><w:rFonts w:cs=\"Arial\" w:ascii=\"Calibri\" w:hAnsi=\"Calibri\"/><w:rtl/></w:rPr>"
+                                    } else {
+                                        "<w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:cs=\"Mangal\" w:eastAsia=\"MS Mincho\"/></w:rPr>"
+                                    }
+                                    val pPrXml = if (pStyleTag.isNotEmpty() || bidiTag.isNotEmpty()) "<w:pPr>$pStyleTag$bidiTag</w:pPr>" else ""
+                                    docBody.append("""        <w:p>
+            $pPrXml<w:r>$rPrTag<w:t xml:space="preserve">$escaped</w:t></w:r>
         </w:p>
 """)
+                                }
+                            }
+
+                            is PdfLayoutDocxExtractor.StructuredBlock.Table -> {
+                                val colCount = blk.rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
+                                val colWidthDxa = (9026 / colCount).coerceAtLeast(900)
+                                docBody.append("""        <w:tbl>
+            <w:tblPr>
+                <w:tblStyle w:val="TableGrid"/>
+                <w:tblW w:w="9026" w:type="dxa"/>
+                <w:tblBorders>
+                    <w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                    <w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                    <w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                    <w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                    <w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                    <w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+                </w:tblBorders>
+            </w:tblPr>
+            <w:tblGrid>""")
+                                repeat(colCount) {
+                                    docBody.append("<w:gridCol w:w=\"$colWidthDxa\"/>")
+                                }
+                                docBody.append("</w:tblGrid>\n")
+                                for (rowCells in blk.rows) {
+                                    docBody.append("            <w:tr>\n")
+                                    for (cIdx in 0 until colCount) {
+                                        val rawCell = rowCells.getOrNull(cIdx).orEmpty()
+                                        val safeCell = escapeXml(stripInvalidXmlChars(rawCell))
+                                        val cellRtl = PdfLayoutDocxExtractor.containsRtlScript(rawCell)
+                                        val cellPpr = if (cellRtl) "<w:pPr><w:bidi/></w:pPr>" else ""
+                                        docBody.append("""                <w:tc><w:tcPr><w:tcW w:w="$colWidthDxa" w:type="dxa"/></w:tcPr><w:p>$cellPpr<w:r><w:t xml:space="preserve">$safeCell</w:t></w:r></w:p></w:tc>
+""")
+                                    }
+                                    docBody.append("            </w:tr>\n")
+                                }
+                                docBody.append("        </w:tbl>\n")
+                            }
                         }
                     }
 
                     val rId = pageRelIdMap[pageContent.pageNumber]
                     if (rId != null && pageContent.imageWidthPx > 0 && pageContent.imageHeightPx > 0) {
-                        // Fit cleanly within A4 printable width (approx 5,900,000 EMU = ~6.45 inches)
                         val maxWidthEmu = 5760000L
                         val aspect = pageContent.imageHeightPx.toDouble() / pageContent.imageWidthPx.toDouble()
                         val cx = maxWidthEmu
@@ -800,6 +1050,14 @@ object DocumentConverterEngine {
                     </wp:inline>
                 </w:drawing>
             </w:r>
+        </w:p>
+""")
+                    }
+
+                    pageContent.pageNote?.let { note ->
+                        val escapedNote = escapeXml(stripInvalidXmlChars(note))
+                        docBody.append("""        <w:p>
+            <w:r><w:rPr><w:i/><w:sz w:val="16"/><w:color w:val="64748B"/></w:rPr><w:t xml:space="preserve">$escapedNote</w:t></w:r>
         </w:p>
 """)
                     }
@@ -852,8 +1110,19 @@ object DocumentConverterEngine {
     suspend fun stampWatermarkOnPdf(
         sourcePdf: File,
         outputPdf: File,
-        options: WatermarkOptions
+        options: WatermarkOptions,
+        context: Context? = null
     ): Boolean = withContext(Dispatchers.IO) {
+        if (context != null) {
+            val vectorSuccess = PdfBoxVectorEngine.stampWatermarkVector(
+                context = context,
+                sourcePdf = sourcePdf,
+                outputPdf = outputPdf,
+                options = options
+            )
+            if (vectorSuccess) return@withContext true
+        }
+
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
         val newDoc = PdfDocument()
@@ -871,6 +1140,12 @@ object DocumentConverterEngine {
             pfd = ParcelFileDescriptor.open(sourcePdf, ParcelFileDescriptor.MODE_READ_ONLY)
             renderer = PdfRenderer(pfd)
             val totalPages = renderer.pageCount
+
+            val targetIndices: Set<Int> = when {
+                options.pageRangeSpec.isNotBlank() -> PdfPageRangeParser.parseIndices(options.pageRangeSpec, totalPages)
+                options.applyToAllPages -> (0 until totalPages).toSet()
+                else -> setOf(0)
+            }
 
             val watermarkPaint = Paint().apply {
                 color = options.colorHex.toInt()
@@ -903,7 +1178,19 @@ object DocumentConverterEngine {
                 canvas.drawBitmap(pageBmp, null, Rect(0, 0, w, h), null)
                 pageBmp.recycle()
 
-                if (options.applyToAllPages || pageIdx == 0) {
+                if (pageIdx in targetIndices) {
+                    val (anchorNormX, anchorNormY) = when (options.positionPreset.uppercase()) {
+                        "TOP_LEFT" -> 0.22f to 0.16f
+                        "TOP_CENTER" -> 0.50f to 0.14f
+                        "TOP_RIGHT" -> 0.78f to 0.16f
+                        "BOTTOM_LEFT" -> 0.22f to 0.84f
+                        "BOTTOM_CENTER" -> 0.50f to 0.86f
+                        "BOTTOM_RIGHT" -> 0.78f to 0.84f
+                        else -> 0.50f to 0.50f
+                    }
+                    val cx = w * anchorNormX
+                    val cy = h * anchorNormY
+
                     val bmp = logoBitmap
                     if (bmp != null) {
                         val targetSpan = minOf(w, h) * options.imageScale.coerceIn(0.12f, 0.85f)
@@ -911,8 +1198,8 @@ object DocumentConverterEngine {
                         val drawW = targetSpan
                         val drawH = targetSpan * ratio
                         canvas.save()
-                        canvas.rotate(-options.rotationAngle, w / 2f, h / 2f)
                         if (options.isTiledPattern) {
+                            canvas.rotate(-options.rotationAngle, w / 2f, h / 2f)
                             val stepX = (drawW * 1.6f).coerceAtLeast(140f)
                             val stepY = (drawH * 1.8f).coerceAtLeast(140f)
                             for (x in (-w).toInt()..(w * 2).toInt() step stepX.toInt()) {
@@ -922,9 +1209,9 @@ object DocumentConverterEngine {
                                 }
                             }
                         } else {
-                            val cx = w / 2f
-                            val cy = if (options.text.isNotBlank()) h * 0.44f else h / 2f
-                            val dest = RectF(cx - drawW / 2f, cy - drawH / 2f, cx + drawW / 2f, cy + drawH / 2f)
+                            val logoCy = if (options.text.isNotBlank()) (cy - h * 0.06f).coerceIn(drawH * 0.5f, h - drawH * 0.5f) else cy
+                            canvas.rotate(-options.rotationAngle, cx, logoCy)
+                            val dest = RectF(cx - drawW / 2f, logoCy - drawH / 2f, cx + drawW / 2f, logoCy + drawH / 2f)
                             canvas.drawBitmap(bmp, null, dest, logoPaint)
                         }
                         canvas.restore()
@@ -942,9 +1229,9 @@ object DocumentConverterEngine {
                                 }
                             }
                         } else {
-                            canvas.rotate(-options.rotationAngle, w / 2f, h / 2f)
-                            val textY = if (bmp != null) h * 0.62f else h / 2f
-                            canvas.drawText(options.text, w / 2f, textY, watermarkPaint)
+                            val textCy = if (bmp != null) (cy + h * 0.09f).coerceAtMost(h * 0.94f) else cy
+                            canvas.rotate(-options.rotationAngle, cx, textCy)
+                            canvas.drawText(options.text, cx, textCy, watermarkPaint)
                         }
                         canvas.restore()
                     }
@@ -957,7 +1244,8 @@ object DocumentConverterEngine {
                 newDoc.writeTo(fos)
             }
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
             Log.e(TAG, "Error stamping watermark", e)
             false
         } finally {
@@ -1086,8 +1374,9 @@ object DocumentConverterEngine {
     ): Boolean = withContext(Dispatchers.IO) {
         try {
             val paragraphs = mutableListOf<WordParagraph>()
-            context.contentResolver.openInputStream(txtUri)?.use { input ->
-                BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { reader ->
+            val input = context.contentResolver.openInputStream(txtUri) ?: return@withContext false
+            input.use { stream ->
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
                     var line: String? = reader.readLine()
                     while (line != null) {
                         val trimmed = line.trimEnd()
@@ -1105,6 +1394,31 @@ object DocumentConverterEngine {
             true
         } catch (e: Exception) {
             Log.e(TAG, "Error converting TXT to PDF", e)
+            runCatching { if (outputFile.exists()) outputFile.delete() }
+            false
+        }
+    }
+
+    suspend fun convertTextToPdf(
+        rawText: String,
+        outputFile: File,
+        docTitle: String = "Text Document"
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val paragraphs = rawText
+                .replace("\r\n", "\n")
+                .replace('\r', '\n')
+                .split('\n')
+                .mapNotNull { line ->
+                    val trimmed = line.trimEnd()
+                    if (trimmed.isNotBlank()) WordParagraph(text = trimmed) else null
+                }
+                .ifEmpty { listOf(WordParagraph(text = "(Empty text file)")) }
+            renderParagraphsToPdf(paragraphs, outputFile, docTitle)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Error converting plain text to PDF", e)
+            runCatching { if (outputFile.exists()) outputFile.delete() }
             false
         }
     }

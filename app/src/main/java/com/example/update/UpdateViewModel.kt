@@ -74,6 +74,35 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
+     * Reconstructs an AppReleaseInfo pushed via FCM/Notification when the user taps
+     * a release alert from backgrounded or terminated state, opening the update dialog immediately.
+     */
+    fun handleNotificationIntent(context: Context, releaseFromPush: AppReleaseInfo?) {
+        if (releaseFromPush != null && VersionComparator.isNewer(
+                remoteVersion = releaseFromPush.versionName,
+                currentVersion = BuildConfig.VERSION_NAME,
+                remoteCode = releaseFromPush.versionCode,
+                currentCode = BuildConfig.VERSION_CODE
+            )
+        ) {
+            _updateState.value = UpdateState.UpdateAvailable(releaseFromPush)
+            _showUpdateDialog.value = true
+        }
+        checkForUpdates(context, manual = releaseFromPush == null)
+    }
+
+    /**
+     * Lightweight fallback update check when the app returns to foreground, ensuring devices
+     * that missed FCM pushes due to OEM battery savers or offline periods still receive updates.
+     */
+    fun checkForegroundFallback(context: Context) {
+        if (UpdatePushCoordinator.shouldRunForegroundFallback(context)) {
+            UpdatePushCoordinator.ensureTopicSubscribed(context)
+            checkForUpdates(context, manual = false)
+        }
+    }
+
+    /**
      * Start downloading the APK file for the current release.
      */
     fun startDownload(context: Context) {
@@ -176,9 +205,14 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun saveRepoSettings(context: Context, owner: String, repo: String) {
-        UpdateManager.setGithubRepo(context, owner, repo)
+        val cleanOwner = owner.trim()
+        val cleanRepo = repo.trim()
+        if (!UpdateManager.setGithubRepo(context, cleanOwner, cleanRepo)) {
+            _userMessage.value = "Invalid GitHub owner or repository name (use letters, numbers, '.', '_' or '-')."
+            return
+        }
         _showSettingsDialog.value = false
-        _userMessage.value = "Repository updated to $owner/$repo"
+        _userMessage.value = "Repository updated to $cleanOwner/$cleanRepo"
         checkForUpdates(context, manual = true)
     }
 

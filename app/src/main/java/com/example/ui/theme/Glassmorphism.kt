@@ -15,6 +15,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -84,8 +85,8 @@ fun LiquidGlassBackground(
             .fillMaxSize()
             .background(Color(0xFF050814)) // Deep liquid abyss
     ) {
-        // Fluid GPU Canvas drawing soft ambient glowing fluid spheres
-        Canvas(modifier = Modifier.fillMaxSize()) {
+        // Fluid GPU Canvas drawing soft ambient glowing fluid spheres (purely decorative)
+        Canvas(modifier = Modifier.fillMaxSize().clearAndSetSemantics {}) {
             val width = size.width
             val height = size.height
 

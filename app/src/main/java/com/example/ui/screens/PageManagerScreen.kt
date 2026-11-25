@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -9,17 +10,25 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.CallSplit
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.RotateLeft
 import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -32,6 +41,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -41,20 +51,25 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.pdf.PdfExportEngine
+import com.example.data.pdf.PdfPageRangeParser
 import com.example.ui.AppScreen
 import com.example.ui.PdfViewModel
 import com.example.ui.theme.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Unique identity per arranged page slot so duplicating, rotating, replacing,
- * inserting blank/notes pages, drag-reordering, and batch-deleting never collide.
+ * inserting blank/notes/external-PDF pages, drag-reordering, and batch-deleting never collide.
  */
 private data class ManagedPageItem(
     val uid: Long,
-    val originalIndex: Int, // -1 = Blank Page, -2 = Notes Page, -3 = Replaced Slot
+    val originalIndex: Int, // -1 = Blank Page, -2 = Notes Page, -3 = Replaced/Inserted External Slot
     val rotationDegrees: Int = 0,
     val replacementImageUri: String? = null,
     val replacementPdfUri: String? = null,
+    val replacementPdfPageIndex: Int = 0,
     val replacementLabel: String? = null
 )
 
@@ -71,6 +86,7 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
     val currentDoc by viewModel.currentDocument.collectAsStateWithLifecycle()
     val pageBitmaps by viewModel.pageBitmaps.collectAsStateWithLifecycle()
     val haptic = LocalHapticFeedback.current
+    val context = LocalContext.current
 
     val totalOriginalPages = currentDoc?.pageCount ?: 0
     var nextUid by remember(currentDoc) { mutableLongStateOf(totalOriginalPages.toLong() + 1L) }
@@ -83,18 +99,55 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
         }
     }
 
+    val coroutineScope = rememberCoroutineScope()
     val selectedUids = remember(currentDoc) { mutableStateListOf<Long>() }
+    val undoHistory = remember(currentDoc) { mutableStateListOf<List<ManagedPageItem>>() }
+    val redoHistory = remember(currentDoc) { mutableStateListOf<List<ManagedPageItem>>() }
+
+    val pushUndoSnapshot: () -> Unit = {
+        undoHistory.add(pageItems.toList())
+        if (undoHistory.size > 40) undoHistory.removeAt(0)
+        redoHistory.clear()
+    }
+
+    val performUndo: () -> Unit = {
+        if (undoHistory.isNotEmpty()) {
+            redoHistory.add(pageItems.toList())
+            val prev = undoHistory.removeAt(undoHistory.lastIndex)
+            pageItems.clear()
+            pageItems.addAll(prev)
+            selectedUids.removeAll { uid -> pageItems.none { it.uid == uid } }
+        }
+    }
+
+    val performRedo: () -> Unit = {
+        if (redoHistory.isNotEmpty()) {
+            undoHistory.add(pageItems.toList())
+            val next = redoHistory.removeAt(redoHistory.lastIndex)
+            pageItems.clear()
+            pageItems.addAll(next)
+            selectedUids.removeAll { uid -> pageItems.none { it.uid == uid } }
+        }
+    }
+
     var isMultiSelectMode by remember(currentDoc) { mutableStateOf(false) }
     var gridColumns by remember { mutableIntStateOf(2) }
 
     var isSaving by remember { mutableStateOf(false) }
+    var showApplyConfirmDialog by remember { mutableStateOf(false) }
     var showExtractDialog by remember { mutableStateOf(false) }
     var extractTitle by remember { mutableStateOf("") }
 
-    // Organizer 2.0 state: Split, Replace Page, Duplicate Detection, Drag-Reorder
+    // Organizer 2.0 state: Split, Replace Page, Insert External PDF Range, Move-to-Position, Duplicate Detection, Drag-Reorder
     var showSplitDialog by remember { mutableStateOf(false) }
     var showReplaceDialog by remember { mutableStateOf(false) }
+    var showMoveToPositionDialog by remember { mutableStateOf(false) }
     var targetReplaceUid by remember { mutableStateOf<Long?>(null) }
+
+    var pendingExternalPdfUri by remember { mutableStateOf<String?>(null) }
+    var pendingExternalPdfPageCount by remember { mutableIntStateOf(0) }
+    var pendingExternalPdfMode by remember { mutableStateOf("INSERT") } // "INSERT" or "REPLACE"
+    var showInsertPdfRangeDialog by remember { mutableStateOf(false) }
 
     var isScanningDuplicates by remember { mutableStateOf(false) }
     var duplicateMatches by remember(currentDoc) { mutableStateOf<List<PdfExportEngine.DuplicatePageMatch>>(emptyList()) }
@@ -103,18 +156,27 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
     val gridState = rememberLazyGridState()
     var draggedUid by remember { mutableStateOf<Long?>(null) }
     var dragOffset by remember { mutableStateOf(Offset.Zero) }
+    var preDragSnapshot by remember { mutableStateOf<List<ManagedPageItem>?>(null) }
 
     val replaceImageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         val uid = targetReplaceUid ?: return@rememberLauncherForActivityResult
         if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {}
             val idx = pageItems.indexOfFirst { it.uid == uid }
             if (idx >= 0) {
+                pushUndoSnapshot()
                 pageItems[idx] = pageItems[idx].copy(
                     originalIndex = -3,
                     replacementImageUri = uri.toString(),
                     replacementPdfUri = null,
+                    replacementPdfPageIndex = 0,
                     replacementLabel = "Image Page"
                 )
             }
@@ -126,14 +188,56 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
     ) { uri: Uri? ->
         val uid = targetReplaceUid ?: return@rememberLauncherForActivityResult
         if (uri != null) {
-            val idx = pageItems.indexOfFirst { it.uid == uid }
-            if (idx >= 0) {
-                pageItems[idx] = pageItems[idx].copy(
-                    originalIndex = -3,
-                    replacementImageUri = null,
-                    replacementPdfUri = uri.toString(),
-                    replacementLabel = "PDF Page #1"
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
+            } catch (_: Exception) {}
+            coroutineScope.launch {
+                val count = withContext(Dispatchers.IO) {
+                    PdfExportEngine.getPdfPageCountFromUri(context, uri).coerceAtLeast(1)
+                }
+                if (count == 1) {
+                    val idx = pageItems.indexOfFirst { it.uid == uid }
+                    if (idx >= 0) {
+                        pushUndoSnapshot()
+                        pageItems[idx] = pageItems[idx].copy(
+                            originalIndex = -3,
+                            replacementImageUri = null,
+                            replacementPdfUri = uri.toString(),
+                            replacementPdfPageIndex = 0,
+                            replacementLabel = "PDF Page #1"
+                        )
+                    }
+                } else {
+                    pendingExternalPdfUri = uri.toString()
+                    pendingExternalPdfPageCount = count
+                    pendingExternalPdfMode = "REPLACE"
+                    showInsertPdfRangeDialog = true
+                }
+            }
+        }
+    }
+
+    val insertPdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {}
+            coroutineScope.launch {
+                val count = withContext(Dispatchers.IO) {
+                    PdfExportEngine.getPdfPageCountFromUri(context, uri).coerceAtLeast(1)
+                }
+                pendingExternalPdfUri = uri.toString()
+                pendingExternalPdfPageCount = count
+                pendingExternalPdfMode = "INSERT"
+                showInsertPdfRangeDialog = true
             }
         }
     }
@@ -200,7 +304,32 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                 },
                 actions = {
                     IconButton(
+                        onClick = performUndo,
+                        enabled = undoHistory.isNotEmpty() && !isSaving,
+                        modifier = Modifier.testTag("page_manager_undo_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Undo,
+                            contentDescription = "Undo Page Edit",
+                            tint = if (undoHistory.isNotEmpty()) AcrobatTextPrimary else AcrobatTextMuted
+                        )
+                    }
+
+                    IconButton(
+                        onClick = performRedo,
+                        enabled = redoHistory.isNotEmpty() && !isSaving,
+                        modifier = Modifier.testTag("page_manager_redo_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Redo,
+                            contentDescription = "Redo Page Edit",
+                            tint = if (redoHistory.isNotEmpty()) AcrobatTextPrimary else AcrobatTextMuted
+                        )
+                    }
+
+                    IconButton(
                         onClick = {
+                            pushUndoSnapshot()
                             pageItems.clear()
                             for (i in 0 until totalOriginalPages) {
                                 pageItems.add(ManagedPageItem(uid = nextUid++, originalIndex = i, rotationDegrees = 0))
@@ -234,36 +363,8 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
 
                     Button(
                         onClick = {
-                            val doc = currentDoc ?: return@Button
-                            if (pageItems.isEmpty()) return@Button
-                            isSaving = true
-                            val hasReplacements = pageItems.any {
-                                !it.replacementImageUri.isNullOrBlank() || !it.replacementPdfUri.isNullOrBlank()
-                            }
-                            if (hasReplacements) {
-                                viewModel.organizeDocumentPagesAdvanced(
-                                    doc = doc,
-                                    slots = pageItems.map {
-                                        PdfExportEngine.PageSlotSpec(
-                                            originalIndex = it.originalIndex,
-                                            rotationDegrees = it.rotationDegrees,
-                                            replacementImageUri = it.replacementImageUri,
-                                            replacementPdfUri = it.replacementPdfUri,
-                                            replacementPdfPageIndex = 0
-                                        )
-                                    },
-                                    newTitle = "${doc.title}_organized"
-                                ) {
-                                    isSaving = false
-                                }
-                            } else {
-                                viewModel.organizeDocumentPagesWithRotations(
-                                    doc = doc,
-                                    orderedPages = pageItems.map { it.originalIndex to it.rotationDegrees },
-                                    newTitle = "${doc.title}_organized"
-                                ) {
-                                    isSaving = false
-                                }
+                            if (currentDoc != null && pageItems.isNotEmpty()) {
+                                showApplyConfirmDialog = true
                             }
                         },
                         enabled = pageItems.isNotEmpty() && !isSaving,
@@ -272,7 +373,7 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                             contentColor = Color.White
                         ),
                         shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         modifier = Modifier
                             .padding(end = 8.dp)
                             .testTag("save_organized_pages_button")
@@ -299,38 +400,108 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                     .fillMaxWidth()
                     .navigationBarsPadding()
             ) {
-                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         val canMoveEarlier = selectedPositionSingle != null && selectedPositionSingle > 0
                         IconButton(
                             onClick = {
                                 val idx = selectedPositionSingle ?: return@IconButton
                                 if (idx > 0) {
+                                    pushUndoSnapshot()
                                     val item = pageItems.removeAt(idx)
                                     pageItems.add(idx - 1, item)
                                 }
                             },
                             enabled = canMoveEarlier,
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(if (canMoveEarlier) CrimsonPrimary else AcrobatDarkSurfaceVariant)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .testTag("move_page_earlier_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Move Earlier",
-                                tint = if (canMoveEarlier) Color.White else AcrobatTextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (canMoveEarlier) CrimsonPrimary else AcrobatDarkSurfaceVariant),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Move Earlier",
+                                    tint = if (canMoveEarlier) Color.White else AcrobatTextMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        // Move to Position N button
+                        IconButton(
+                            onClick = {
+                                if (selectedPositionSingle != null && pageItems.size > 1) {
+                                    showMoveToPositionDialog = true
+                                }
+                            },
+                            enabled = selectedPositionSingle != null && pageItems.size > 1,
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("move_to_position_button")
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selectedPositionSingle != null && pageItems.size > 1) AdfElectricCyan else AcrobatDarkSurfaceVariant),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.LowPriority,
+                                    contentDescription = "Move to Position",
+                                    tint = if (selectedPositionSingle != null && pageItems.size > 1) AdfMidnightBackground else AcrobatTextMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        // Rotate Counter-Clockwise (-90°)
+                        IconButton(
+                            onClick = {
+                                pushUndoSnapshot()
+                                val uidSet = selectedUids.toSet()
+                                for (i in pageItems.indices) {
+                                    val item = pageItems[i]
+                                    if (uidSet.isEmpty() || uidSet.contains(item.uid)) {
+                                        pageItems[i] = item.copy(rotationDegrees = (item.rotationDegrees + 270) % 360)
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("rotate_ccw_button")
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(AcrobatDarkSurfaceVariant),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.RotateLeft,
+                                    contentDescription = "Rotate Left 90°",
+                                    tint = AcrobatTextPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
 
                         Button(
                             onClick = {
+                                pushUndoSnapshot()
                                 val uidSet = selectedUids.toSet()
                                 for (i in pageItems.indices) {
                                     val item = pageItems[i]
@@ -345,9 +516,11 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                             ),
                             shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier.testTag("rotate_selected_button")
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("rotate_selected_button")
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate", modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate Right 90°", modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = if (selectedUids.isNotEmpty()) "Rotate (${selectedUids.size})" else "Rotate All",
@@ -364,22 +537,29 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                             },
                             enabled = selectedPositionSingle != null,
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(if (selectedPositionSingle != null) Color(0xFF0EA5E9) else AcrobatDarkSurfaceVariant)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .testTag("replace_page_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.FindReplace,
-                                contentDescription = "Replace Page",
-                                tint = if (selectedPositionSingle != null) Color.White else AcrobatTextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selectedPositionSingle != null) Color(0xFF0EA5E9) else AcrobatDarkSurfaceVariant),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FindReplace,
+                                    contentDescription = "Replace Page",
+                                    tint = if (selectedPositionSingle != null) Color.White else AcrobatTextMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
 
                         IconButton(
                             onClick = {
                                 val idx = selectedPositionSingle ?: return@IconButton
+                                pushUndoSnapshot()
                                 val item = pageItems[idx]
                                 val copyItem = item.copy(uid = nextUid++)
                                 pageItems.add(idx + 1, copyItem)
@@ -388,17 +568,23 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                             },
                             enabled = selectedPositionSingle != null,
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(if (selectedPositionSingle != null) CrimsonPrimary else AcrobatDarkSurfaceVariant)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .testTag("duplicate_page_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.ContentCopy,
-                                contentDescription = "Duplicate Page",
-                                tint = if (selectedPositionSingle != null) Color.White else AcrobatTextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selectedPositionSingle != null) CrimsonPrimary else AcrobatDarkSurfaceVariant),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentCopy,
+                                    contentDescription = "Duplicate Page",
+                                    tint = if (selectedPositionSingle != null) Color.White else AcrobatTextMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
 
                         IconButton(
@@ -410,23 +596,30 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                             },
                             enabled = selectedUids.isNotEmpty(),
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(if (selectedUids.isNotEmpty()) CrimsonPrimary else AcrobatDarkSurfaceVariant)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .testTag("extract_pages_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.DriveFileMove,
-                                contentDescription = "Extract to PDF",
-                                tint = if (selectedUids.isNotEmpty()) Color.White else AcrobatTextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selectedUids.isNotEmpty()) CrimsonPrimary else AcrobatDarkSurfaceVariant),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.DriveFileMove,
+                                    contentDescription = "Extract to PDF",
+                                    tint = if (selectedUids.isNotEmpty()) Color.White else AcrobatTextMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
 
                         val canDeleteSelected = selectedUids.isNotEmpty() && pageItems.size > selectedUids.size
                         IconButton(
                             onClick = {
                                 if (canDeleteSelected) {
+                                    pushUndoSnapshot()
                                     val toRemove = selectedUids.toSet()
                                     pageItems.removeAll { toRemove.contains(it.uid) }
                                     selectedUids.clear()
@@ -434,17 +627,23 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                             },
                             enabled = canDeleteSelected,
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(if (canDeleteSelected) Color(0xFFEF4444) else AcrobatDarkSurfaceVariant)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .testTag("delete_selected_pages_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Delete,
-                                contentDescription = "Delete Selected",
-                                tint = if (canDeleteSelected) Color.White else AcrobatTextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (canDeleteSelected) Color(0xFFEF4444) else AcrobatDarkSurfaceVariant),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = "Delete Selected",
+                                    tint = if (canDeleteSelected) Color.White else AcrobatTextMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
 
                         val canMoveLater = selectedPositionSingle != null && selectedPositionSingle < pageItems.size - 1
@@ -452,23 +651,30 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                             onClick = {
                                 val idx = selectedPositionSingle ?: return@IconButton
                                 if (idx < pageItems.size - 1) {
+                                    pushUndoSnapshot()
                                     val item = pageItems.removeAt(idx)
                                     pageItems.add(idx + 1, item)
                                 }
                             },
                             enabled = canMoveLater,
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(if (canMoveLater) CrimsonPrimary else AcrobatDarkSurfaceVariant)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .testTag("move_page_later_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                                contentDescription = "Move Later",
-                                tint = if (canMoveLater) Color.White else AcrobatTextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (canMoveLater) CrimsonPrimary else AcrobatDarkSurfaceVariant),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                    contentDescription = "Move Later",
+                                    tint = if (canMoveLater) Color.White else AcrobatTextMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -482,7 +688,7 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                 .padding(padding)
                 .padding(horizontal = 14.dp)
         ) {
-            // Organizer 2.0 Action Chips Row
+            // Organizer 2.0 Action Chips Row (horizontally scrollable so + From PDF and Select All never clip)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -490,9 +696,16 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     AssistChip(
                         onClick = {
+                            pushUndoSnapshot()
                             val lastSelPos = selectedUids.lastOrNull()?.let { uid -> pageItems.indexOfFirst { it.uid == uid } }
                             val insertAt = if (lastSelPos != null && lastSelPos >= 0) (lastSelPos + 1).coerceAtMost(pageItems.size) else pageItems.size
                             pageItems.add(insertAt, ManagedPageItem(uid = nextUid++, originalIndex = -1, rotationDegrees = 0))
@@ -505,6 +718,7 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
 
                     AssistChip(
                         onClick = {
+                            pushUndoSnapshot()
                             val lastSelPos = selectedUids.lastOrNull()?.let { uid -> pageItems.indexOfFirst { it.uid == uid } }
                             val insertAt = if (lastSelPos != null && lastSelPos >= 0) (lastSelPos + 1).coerceAtMost(pageItems.size) else pageItems.size
                             pageItems.add(insertAt, ManagedPageItem(uid = nextUid++, originalIndex = -2, rotationDegrees = 0))
@@ -516,10 +730,46 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                     )
 
                     AssistChip(
+                        onClick = {
+                            insertPdfLauncher.launch(arrayOf("application/pdf"))
+                        },
+                        label = { Text("+ From PDF", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = { Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(14.dp), tint = AdfElectricCyan) },
+                        colors = AssistChipDefaults.assistChipColors(containerColor = AcrobatDarkSurfaceElevated, labelColor = AdfElectricCyan),
+                        border = BorderStroke(1.dp, AdfElectricCyan.copy(alpha = 0.5f)),
+                        modifier = Modifier.testTag("insert_pdf_pages_chip")
+                    )
+
+                    AssistChip(
+                        onClick = {
+                            isMultiSelectMode = true
+                            if (selectedUids.size == pageItems.size) {
+                                selectedUids.clear()
+                            } else {
+                                selectedUids.clear()
+                                pageItems.forEach { selectedUids.add(it.uid) }
+                            }
+                        },
+                        label = {
+                            Text(
+                                text = if (selectedUids.size == pageItems.size && pageItems.isNotEmpty()) "Deselect All" else "Select All",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = if (selectedUids.size == pageItems.size && pageItems.isNotEmpty()) CrimsonPrimary.copy(alpha = 0.25f) else AcrobatDarkSurfaceElevated,
+                            labelColor = if (selectedUids.size == pageItems.size && pageItems.isNotEmpty()) CrimsonAccent else AcrobatTextPrimary
+                        ),
+                        border = BorderStroke(1.dp, if (selectedUids.size == pageItems.size && pageItems.isNotEmpty()) CrimsonPrimary else AcrobatDarkBorder),
+                        modifier = Modifier.testTag("select_all_pages_chip")
+                    )
+
+                    AssistChip(
                         onClick = { showSplitDialog = true },
                         enabled = totalOriginalPages >= 2,
                         label = { Text("Split", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
-                        leadingIcon = { Icon(Icons.Default.CallSplit, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF38BDF8)) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.CallSplit, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF38BDF8)) },
                         colors = AssistChipDefaults.assistChipColors(containerColor = AcrobatDarkSurfaceElevated, labelColor = Color(0xFF38BDF8)),
                         border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.5f)),
                         modifier = Modifier.testTag("split_pdf_chip")
@@ -556,7 +806,7 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
 
                 IconButton(
                     onClick = { gridColumns = if (gridColumns == 2) 3 else 2 },
-                    modifier = Modifier.size(32.dp)
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                 ) {
                     Icon(
                         imageVector = if (gridColumns == 2) Icons.Default.ViewModule else Icons.Default.GridView,
@@ -564,34 +814,6 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                         tint = AcrobatTextSecondary,
                         modifier = Modifier.size(18.dp)
                     )
-                }
-            }
-
-            if (isMultiSelectMode) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 4.dp),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    TextButton(
-                        onClick = {
-                            if (selectedUids.size == pageItems.size) {
-                                selectedUids.clear()
-                            } else {
-                                selectedUids.clear()
-                                pageItems.forEach { selectedUids.add(it.uid) }
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = if (selectedUids.size == pageItems.size) "Deselect All" else "Select All (${pageItems.size})",
-                            color = CrimsonAccent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
                 }
             }
 
@@ -614,6 +836,7 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                                         startOffset.y <= info.offset.y + info.size.height
                                 }
                                 if (hitItem != null && hitItem.index in pageItems.indices) {
+                                    preDragSnapshot = pageItems.toList()
                                     draggedUid = pageItems[hitItem.index].uid
                                     dragOffset = Offset.Zero
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -649,10 +872,18 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                                 }
                             },
                             onDragEnd = {
+                                val before = preDragSnapshot
+                                if (before != null && before != pageItems.toList()) {
+                                    undoHistory.add(before)
+                                    if (undoHistory.size > 40) undoHistory.removeAt(0)
+                                    redoHistory.clear()
+                                }
+                                preDragSnapshot = null
                                 draggedUid = null
                                 dragOffset = Offset.Zero
                             },
                             onDragCancel = {
+                                preDragSnapshot = null
                                 draggedUid = null
                                 dragOffset = Offset.Zero
                             }
@@ -746,7 +977,7 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                                     }
                                     originalIndex == -1 -> {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Icon(Icons.Default.InsertDriveFile, contentDescription = null, tint = Color.LightGray, modifier = Modifier.size(32.dp))
+                                            Icon(Icons.AutoMirrored.Filled.InsertDriveFile, contentDescription = null, tint = Color.LightGray, modifier = Modifier.size(32.dp))
                                             Spacer(modifier = Modifier.height(4.dp))
                                             Text("Blank Page", color = Color.Gray, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                         }
@@ -821,63 +1052,128 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                                 }
                             }
 
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(AcrobatDarkSurfaceVariant)
-                                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column {
-                                    Text(
-                                        text = "Page ${currentPosition + 1}",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                        color = if (isSelected) CrimsonAccent else AcrobatTextPrimary
-                                    )
-                                    Text(
-                                        text = when (originalIndex) {
-                                            -1 -> "Inserted Blank"
-                                            -2 -> "Inserted Note"
-                                            -3 -> pageItem.replacementLabel ?: "Replaced"
-                                            else -> "Orig #${originalIndex + 1}"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.sp),
-                                        color = AcrobatTextMuted
-                                    )
-                                }
-
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    IconButton(
-                                        onClick = {
-                                            pageItems[currentPosition] = pageItem.copy(rotationDegrees = (rotation + 90) % 360)
-                                        },
-                                        modifier = Modifier.size(26.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.RotateRight,
-                                            contentDescription = "Rotate",
-                                            tint = if (rotation != 0) CrimsonAccent else AcrobatTextSecondary,
-                                            modifier = Modifier.size(14.dp)
+                            val footerLabel = "Page ${currentPosition + 1}"
+                            val footerSubLabel = when (originalIndex) {
+                                -1 -> "Inserted Blank"
+                                -2 -> "Inserted Note"
+                                -3 -> pageItem.replacementLabel ?: "Replaced"
+                                else -> "Orig #${originalIndex + 1}"
+                            }
+                            if (gridColumns == 2) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(AcrobatDarkSurfaceVariant)
+                                        .padding(start = 8.dp, end = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = footerLabel,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = if (isSelected) CrimsonAccent else AcrobatTextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = footerSubLabel,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.sp),
+                                            color = AcrobatTextMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
 
-                                    IconButton(
-                                        onClick = {
-                                            if (pageItems.size > 1) {
-                                                pageItems.removeAt(currentPosition)
-                                                selectedUids.remove(pageItem.uid)
-                                            }
-                                        },
-                                        enabled = pageItems.size > 1,
-                                        modifier = Modifier.size(26.dp)
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = {
+                                                pushUndoSnapshot()
+                                                pageItems[currentPosition] = pageItem.copy(rotationDegrees = (rotation + 90) % 360)
+                                            },
+                                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.RotateRight,
+                                                contentDescription = "Rotate",
+                                                tint = if (rotation != 0) CrimsonAccent else AcrobatTextSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+
+                                        IconButton(
+                                            onClick = {
+                                                if (pageItems.size > 1) {
+                                                    pushUndoSnapshot()
+                                                    pageItems.removeAt(currentPosition)
+                                                    selectedUids.remove(pageItem.uid)
+                                                }
+                                            },
+                                            enabled = pageItems.size > 1,
+                                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Delete,
+                                                contentDescription = "Delete Page",
+                                                tint = if (pageItems.size > 1) CrimsonPrimary else AcrobatTextMuted,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(AcrobatDarkSurfaceVariant)
+                                        .padding(top = 4.dp)
+                                ) {
+                                    Text(
+                                        text = "$footerLabel • $footerSubLabel",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
+                                        color = if (isSelected) CrimsonAccent else AcrobatTextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 6.dp)
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceEvenly,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Delete,
-                                            contentDescription = "Delete Page",
-                                            tint = if (pageItems.size > 1) CrimsonPrimary else AcrobatTextMuted,
-                                            modifier = Modifier.size(14.dp)
-                                        )
+                                        IconButton(
+                                            onClick = {
+                                                pushUndoSnapshot()
+                                                pageItems[currentPosition] = pageItem.copy(rotationDegrees = (rotation + 90) % 360)
+                                            },
+                                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.RotateRight,
+                                                contentDescription = "Rotate",
+                                                tint = if (rotation != 0) CrimsonAccent else AcrobatTextSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+
+                                        IconButton(
+                                            onClick = {
+                                                if (pageItems.size > 1) {
+                                                    pushUndoSnapshot()
+                                                    pageItems.removeAt(currentPosition)
+                                                    selectedUids.remove(pageItem.uid)
+                                                }
+                                            },
+                                            enabled = pageItems.size > 1,
+                                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Delete,
+                                                contentDescription = "Delete Page",
+                                                tint = if (pageItems.size > 1) CrimsonPrimary else AcrobatTextMuted,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1073,13 +1369,291 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                     ) {
                         Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Replace with PDF Page #1")
+                        Text("Replace with PDF Page...")
                     }
                 }
             },
             confirmButton = {
                 TextButton(onClick = { showReplaceDialog = false }) {
                     Text("Close")
+                }
+            }
+        )
+    }
+
+    // Move to Position N Dialog
+    if (showMoveToPositionDialog && selectedPositionSingle != null) {
+        var posInput by remember { mutableStateOf((selectedPositionSingle + 1).toString()) }
+        val targetPos = posInput.toIntOrNull()
+        val isPosValid = targetPos != null && targetPos in 1..pageItems.size
+        AlertDialog(
+            onDismissRequest = { showMoveToPositionDialog = false },
+            containerColor = AcrobatDarkSurfaceElevated,
+            title = { Text("Move Page to Position", fontWeight = FontWeight.Bold, color = AcrobatTextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Current position: Page ${selectedPositionSingle + 1} of ${pageItems.size}. Enter destination slot (1..${pageItems.size}):",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AcrobatTextSecondary
+                    )
+                    OutlinedTextField(
+                        value = posInput,
+                        onValueChange = { posInput = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Target Position (1..${pageItems.size})") },
+                        isError = !isPosValid,
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("move_to_position_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val destIdx = ((targetPos ?: 1) - 1).coerceIn(0, pageItems.lastIndex)
+                        if (destIdx != selectedPositionSingle) {
+                            pushUndoSnapshot()
+                            val moving = pageItems.removeAt(selectedPositionSingle)
+                            pageItems.add(destIdx, moving)
+                        }
+                        showMoveToPositionDialog = false
+                    },
+                    enabled = isPosValid,
+                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonPrimary),
+                    modifier = Modifier.testTag("confirm_move_to_position_button")
+                ) {
+                    Text("Move Here", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMoveToPositionDialog = false }) {
+                    Text("Cancel", color = AcrobatTextSecondary)
+                }
+            }
+        )
+    }
+
+    // External PDF Page / Range Picker Dialog (Insert Pages from PDF or Replace with chosen PDF page)
+    if (showInsertPdfRangeDialog && pendingExternalPdfUri != null) {
+        val totalExt = pendingExternalPdfPageCount.coerceAtLeast(1)
+        var rangeText by remember(pendingExternalPdfUri, pendingExternalPdfMode) {
+            mutableStateOf(if (pendingExternalPdfMode == "REPLACE") "1" else "1-$totalExt")
+        }
+        val parsedIndices = remember(rangeText, totalExt) {
+            if (pendingExternalPdfMode == "REPLACE") {
+                val p = rangeText.trim().toIntOrNull()
+                if (p != null && p in 1..totalExt) listOf(p - 1) else emptyList()
+            } else {
+                PdfPageRangeParser.parseOrderedIndices(rangeText, totalExt)
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { showInsertPdfRangeDialog = false },
+            containerColor = AcrobatDarkSurfaceElevated,
+            title = {
+                Text(
+                    if (pendingExternalPdfMode == "REPLACE") "Select Replacement PDF Page" else "Insert Pages from External PDF",
+                    fontWeight = FontWeight.Bold,
+                    color = AcrobatTextPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (pendingExternalPdfMode == "REPLACE") {
+                            "Available pages: 1..$totalExt. Enter the 1-based page number to replace the selected slot:"
+                        } else {
+                            "Available pages: 1..$totalExt. Enter a page range (e.g. 1-3, 5, 7-end):"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AcrobatTextSecondary
+                    )
+                    OutlinedTextField(
+                        value = rangeText,
+                        onValueChange = { rangeText = it },
+                        label = { Text(if (pendingExternalPdfMode == "REPLACE") "Page # (1..$totalExt)" else "Page Range Spec") },
+                        isError = parsedIndices.isEmpty(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("external_pdf_range_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val extUri = pendingExternalPdfUri ?: return@Button
+                        if (parsedIndices.isNotEmpty()) {
+                            pushUndoSnapshot()
+                            if (pendingExternalPdfMode == "REPLACE") {
+                                val targetUid = targetReplaceUid
+                                val targetIdx = pageItems.indexOfFirst { it.uid == targetUid }
+                                if (targetIdx >= 0) {
+                                    val chosenPage = parsedIndices.first()
+                                    pageItems[targetIdx] = pageItems[targetIdx].copy(
+                                        originalIndex = -3,
+                                        replacementImageUri = null,
+                                        replacementPdfUri = extUri,
+                                        replacementPdfPageIndex = chosenPage,
+                                        replacementLabel = "PDF p.${chosenPage + 1}"
+                                    )
+                                }
+                            } else {
+                                val lastSelPos = selectedUids.lastOrNull()?.let { uid -> pageItems.indexOfFirst { it.uid == uid } }
+                                var insertAt = if (lastSelPos != null && lastSelPos >= 0) (lastSelPos + 1).coerceAtMost(pageItems.size) else pageItems.size
+                                parsedIndices.forEach { extIdx ->
+                                    pageItems.add(
+                                        insertAt++,
+                                        ManagedPageItem(
+                                            uid = nextUid++,
+                                            originalIndex = -3,
+                                            rotationDegrees = 0,
+                                            replacementPdfUri = extUri,
+                                            replacementPdfPageIndex = extIdx,
+                                            replacementLabel = "PDF p.${extIdx + 1}"
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        showInsertPdfRangeDialog = false
+                    },
+                    enabled = parsedIndices.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AdfElectricCyan, contentColor = AdfMidnightBackground),
+                    modifier = Modifier.testTag("confirm_insert_pdf_range_button")
+                ) {
+                    Text(
+                        if (pendingExternalPdfMode == "REPLACE") "Use Page" else "Insert (${parsedIndices.size})",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showInsertPdfRangeDialog = false }) {
+                    Text("Cancel", color = AcrobatTextSecondary)
+                }
+            }
+        )
+    }
+
+    // Apply Organized PDF Confirmation Dialog (Save New Copy vs Overwrite Original PDF)
+    if (showApplyConfirmDialog && currentDoc != null) {
+        val doc = currentDoc!!
+        AlertDialog(
+            onDismissRequest = { if (!isSaving) showApplyConfirmDialog = false },
+            containerColor = AcrobatDarkSurfaceElevated,
+            title = {
+                Text("Save Organized Document?", fontWeight = FontWeight.Bold, color = AcrobatTextPrimary)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Page count: $totalOriginalPages original -> ${pageItems.size} arranged (lossless vector preservation).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AcrobatTextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "Choose whether to save a new organized PDF copy or safely atomically overwrite the original file.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AcrobatTextSecondary
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        isSaving = true
+                        showApplyConfirmDialog = false
+                        val hasAdvancedSlots = pageItems.any {
+                            it.originalIndex < 0 || !it.replacementImageUri.isNullOrBlank() || !it.replacementPdfUri.isNullOrBlank()
+                        }
+                        if (hasAdvancedSlots) {
+                            viewModel.organizeDocumentPagesAdvanced(
+                                doc = doc,
+                                slots = pageItems.map {
+                                    PdfExportEngine.PageSlotSpec(
+                                        originalIndex = it.originalIndex,
+                                        rotationDegrees = it.rotationDegrees,
+                                        replacementImageUri = it.replacementImageUri,
+                                        replacementPdfUri = it.replacementPdfUri,
+                                        replacementPdfPageIndex = it.replacementPdfPageIndex
+                                    )
+                                },
+                                newTitle = "${doc.title}_organized",
+                                overwriteOriginal = false
+                            ) {
+                                isSaving = false
+                            }
+                        } else {
+                            viewModel.organizeDocumentPagesWithRotations(
+                                doc = doc,
+                                orderedPages = pageItems.map { it.originalIndex to it.rotationDegrees },
+                                newTitle = "${doc.title}_organized",
+                                overwriteOriginal = false
+                            ) {
+                                isSaving = false
+                            }
+                        }
+                    },
+                    enabled = !isSaving,
+                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonPrimary),
+                    modifier = Modifier.testTag("apply_save_copy_button")
+                ) {
+                    Text("Save New Copy", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            isSaving = true
+                            showApplyConfirmDialog = false
+                            val hasAdvancedSlots = pageItems.any {
+                                it.originalIndex < 0 || !it.replacementImageUri.isNullOrBlank() || !it.replacementPdfUri.isNullOrBlank()
+                            }
+                            if (hasAdvancedSlots) {
+                                viewModel.organizeDocumentPagesAdvanced(
+                                    doc = doc,
+                                    slots = pageItems.map {
+                                        PdfExportEngine.PageSlotSpec(
+                                            originalIndex = it.originalIndex,
+                                            rotationDegrees = it.rotationDegrees,
+                                            replacementImageUri = it.replacementImageUri,
+                                            replacementPdfUri = it.replacementPdfUri,
+                                            replacementPdfPageIndex = it.replacementPdfPageIndex
+                                        )
+                                    },
+                                    newTitle = doc.title,
+                                    overwriteOriginal = true
+                                ) {
+                                    isSaving = false
+                                }
+                            } else {
+                                viewModel.organizeDocumentPagesWithRotations(
+                                    doc = doc,
+                                    orderedPages = pageItems.map { it.originalIndex to it.rotationDegrees },
+                                    newTitle = doc.title,
+                                    overwriteOriginal = true
+                                ) {
+                                    isSaving = false
+                                }
+                            }
+                        },
+                        enabled = !isSaving,
+                        modifier = Modifier.testTag("apply_overwrite_original_button")
+                    ) {
+                        Text("Overwrite Original", color = Color(0xFFF59E0B), fontWeight = FontWeight.Bold)
+                    }
+                    TextButton(
+                        onClick = { showApplyConfirmDialog = false },
+                        enabled = !isSaving
+                    ) {
+                        Text("Cancel", color = AcrobatTextSecondary)
+                    }
                 }
             }
         )
@@ -1113,6 +1687,7 @@ fun PageManagerScreen(viewModel: PdfViewModel) {
                         val removeTargets = duplicateTargetIndices
                         val remaining = pageItems.filterNot { it.originalIndex in removeTargets }
                         if (remaining.isNotEmpty()) {
+                            pushUndoSnapshot()
                             pageItems.clear()
                             pageItems.addAll(remaining)
                             selectedUids.clear()

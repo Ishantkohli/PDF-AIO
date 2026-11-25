@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -105,17 +106,19 @@ fun CreditScreen(
     var selectedIndex by remember { mutableIntStateOf(0) }
     var isAutoPlayEnabled by remember { mutableStateOf(true) }
 
-    // STRICT 30 FPS ANIMATION LOOP: Active ONLY while CreditScreen is STARTED
-    var frameTick by remember { mutableIntStateOf(0) }
+    // Smooth 60/90/120+ FPS VSYNC Animation Loop (time-normalized, active while STARTED)
+    var animPhase by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            val targetFrameDurationMs = 33L
+            var lastFrameNanos = 0L
             while (isActive) {
-                val start = System.currentTimeMillis()
-                frameTick++
-                val elapsed = System.currentTimeMillis() - start
-                val sleepMs = (targetFrameDurationMs - elapsed).coerceAtLeast(1L)
-                delay(sleepMs)
+                androidx.compose.runtime.withFrameNanos { frameNanos ->
+                    if (lastFrameNanos > 0L) {
+                        val dtSeconds = ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
+                        animPhase += dtSeconds * 30f
+                    }
+                    lastFrameNanos = frameNanos
+                }
             }
         }
     }
@@ -165,8 +168,7 @@ fun CreditScreen(
                 actions = {
                     IconButton(
                         onClick = {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://ishantkohli.github.io/Web"))
-                            context.startActivity(intent)
+                            openExternalUrl(context, "https://ishantkohli.github.io/Web")
                         },
                         modifier = Modifier.testTag("credits_web_link_button")
                     ) {
@@ -209,8 +211,7 @@ fun CreditScreen(
                 item {
                     DeveloperCredentialsCard(
                         onOpenWebsite = {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://ishantkohli.github.io/Web"))
-                            context.startActivity(intent)
+                            openExternalUrl(context, "https://ishantkohli.github.io/Web")
                         }
                     )
                 }
@@ -303,7 +304,7 @@ fun CreditScreen(
                                     color = Color(0xFFD946EF).copy(alpha = 0.15f)
                                 ) {
                                     Text(
-                                        text = "30 FPS CAPPED",
+                                        text = "60/90/120 FPS",
                                         color = Color(0xFFD946EF),
                                         fontSize = 8.sp,
                                         fontWeight = FontWeight.Bold,
@@ -337,10 +338,9 @@ fun CreditScreen(
                         // The Neon Follow Me Panel
                         NeonElectricalFollowMePanel(
                             platform = activePlatform,
-                            frameTick = frameTick,
+                            animPhase = animPhase,
                             onClick = {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(activePlatform.url))
-                                context.startActivity(intent)
+                                openExternalUrl(context, activePlatform.url)
                             }
                         )
 
@@ -357,7 +357,8 @@ fun CreditScreen(
                                     selectedIndex = if (selectedIndex > 0) selectedIndex - 1 else platforms.size - 1
                                 },
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .defaultMinSize(48.dp, 48.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(AdfObsidianSurface)
                                     .border(1.dp, AdfBorderSubtle, CircleShape)
@@ -385,7 +386,8 @@ fun CreditScreen(
                                     selectedIndex = (selectedIndex + 1) % platforms.size
                                 },
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .defaultMinSize(48.dp, 48.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(AdfObsidianSurface)
                                     .border(1.dp, AdfBorderSubtle, CircleShape)
@@ -449,8 +451,7 @@ fun CreditScreen(
                         ) {
                             Button(
                                 onClick = {
-                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(activePlatform.url))
-                                    context.startActivity(intent)
+                                    openExternalUrl(context, activePlatform.url)
                                 },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = AdfElectricCyan,
@@ -515,7 +516,7 @@ fun CreditScreen(
 
                             val specs = listOf(
                                 "Application Name" to "PDF (AIO) (All-In-One)",
-                                "Release Version" to "v5.3.0 (Build 530)",
+                                "Release Version" to "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
                                 "Lead Architect" to "Ishant Kohli",
                                 "Licensing Contact" to "ishantkohlikohli@gmail.com",
                                 "Copyright" to "© 2026 Ishant Kohli. All rights reserved.",
@@ -608,7 +609,7 @@ fun DeveloperCredentialsCard(
                     )
                 ) {
                     Text(
-                        text = "v5.3.0",
+                        text = "v${BuildConfig.VERSION_NAME}",
                         color = Color(0xFF10B981),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -701,7 +702,7 @@ private fun CredentialRow(label: String, value: String, badge: String, accentCol
 @Composable
 fun NeonElectricalFollowMePanel(
     platform: SocialPlatformInfo,
-    frameTick: Int,
+    animPhase: Float,
     onClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -752,10 +753,10 @@ fun NeonElectricalFollowMePanel(
                 )
         )
 
-        // 30 FPS Canvas Electrical Neon Border
-        Canvas(modifier = Modifier.fillMaxSize()) {
+        // VSYNC Electrical Neon Border (60/90/120+ FPS)
+        Canvas(modifier = Modifier.fillMaxSize().clearAndSetSemantics {}) {
             drawElectricalBorders(
-                tick = frameTick,
+                phase = animPhase,
                 pinkColor = Color(0xFFFF2E93),
                 cyanColor = Color(0xFF00E5FF)
             )
@@ -840,7 +841,7 @@ fun NeonElectricalFollowMePanel(
  * High-performance, lightweight drawing routine for Pink & Cyan energetic electrical lines
  */
 fun DrawScope.drawElectricalBorders(
-    tick: Int,
+    phase: Float,
     pinkColor: Color,
     cyanColor: Color
 ) {
@@ -861,7 +862,7 @@ fun DrawScope.drawElectricalBorders(
     // Left (Pink) Current Path
     val pinkPath = Path()
     pinkPath.moveTo(w * 0.5f, 0f)
-    val jitter1 = sin(tick * 0.5f) * 2f
+    val jitter1 = sin(phase * 0.5f) * 2f
     pinkPath.lineTo(cornerR, -jitter1)
     pinkPath.quadraticTo(0f, 0f, 0f, cornerR)
     pinkPath.lineTo(jitter1, h - cornerR)
@@ -882,7 +883,7 @@ fun DrawScope.drawElectricalBorders(
     // Right (Cyan) Current Path
     val cyanPath = Path()
     cyanPath.moveTo(w * 0.5f, 0f)
-    val jitter2 = cos(tick * 0.5f) * 2f
+    val jitter2 = cos(phase * 0.5f) * 2f
     cyanPath.lineTo(w - cornerR, jitter2)
     cyanPath.quadraticTo(w, 0f, w, cornerR)
     cyanPath.lineTo(w + jitter2, h - cornerR)
@@ -901,8 +902,8 @@ fun DrawScope.drawElectricalBorders(
     )
 
     // Sparks at fusion nodes
-    val topSparkX = w * 0.5f + (sin(tick * 0.6f) * 4f)
-    val botSparkX = w * 0.5f + (cos(tick * 0.6f) * 4f)
+    val topSparkX = w * 0.5f + (sin(phase * 0.6f) * 4f)
+    val botSparkX = w * 0.5f + (cos(phase * 0.6f) * 4f)
     drawCircle(color = Color.White, radius = 2.5.dp.toPx(), center = Offset(topSparkX, 1.dp.toPx()))
     drawCircle(color = Color(0xFFD946EF).copy(alpha = 0.5f), radius = 5.dp.toPx(), center = Offset(topSparkX, 1.dp.toPx()))
     drawCircle(color = Color.White, radius = 2.5.dp.toPx(), center = Offset(botSparkX, h - 1.dp.toPx()))
@@ -998,7 +999,7 @@ fun DeveloperUpdateCard(
                 IconButton(
                     onClick = onOpenSettings,
                     modifier = Modifier
-                        .size(36.dp)
+                        .defaultMinSize(48.dp, 48.dp)
                         .testTag("developer_update_settings_button")
                 ) {
                     Icon(
@@ -1059,3 +1060,11 @@ fun DeveloperUpdateCard(
     }
 }
 
+private fun openExternalUrl(context: Context, url: String) {
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        Toast.makeText(context, "No browser app found to open link", Toast.LENGTH_SHORT).show()
+    }
+}

@@ -21,15 +21,22 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.BrandingWatermark
 import androidx.compose.material.icons.automirrored.filled.Help
+import androidx.compose.material.icons.automirrored.filled.RotateLeft
+import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.automirrored.filled.VolumeMute
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -55,6 +62,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,15 +76,19 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.AnnotationEntity
 import com.example.data.local.StorageRenameCoordinator
 import com.example.data.pdf.DocumentConverterEngine
+import com.example.data.pdf.PdfBoxVectorEngine
+import com.example.data.pdf.PdfPageRangeParser
 import com.example.data.pdf.PdfRedactionEngine
 import com.example.data.pdf.PdfTextLayoutEngine
 import com.example.data.pdf.ShareCoordinator
 import com.example.ui.AnnotationTool
 import com.example.ui.AppScreen
+import com.example.ui.components.SearchAndRedactDialog
 import com.example.ui.PdfViewModel
 import com.example.ui.components.DigitalSignatureDialog
 import com.example.ui.components.FormFieldType
 import com.example.ui.components.FormFillOverlay
+import com.example.ui.components.PageNumberingDialog
 import com.example.ui.components.WatermarkCustomizerDialog
 import com.example.ui.screens.reader.BookmarksBottomSheet
 import com.example.ui.screens.reader.ProviderDeniedSaveCopyDialog
@@ -87,9 +100,14 @@ import com.example.ui.screens.reader.pointerToFittedNormalized
 import com.example.ui.theme.*
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -108,6 +126,8 @@ fun ReaderScreen(viewModel: PdfViewModel) {
     val signatures by viewModel.signatures.collectAsStateWithLifecycle()
     val currentPageTextLayout by viewModel.currentPageTextLayout.collectAsStateWithLifecycle()
     val currentBookmarks by viewModel.currentBookmarks.collectAsStateWithLifecycle()
+    val acroFormState by viewModel.acroFormState.collectAsStateWithLifecycle()
+    val acroFormDraftValues by viewModel.acroFormDraftValues.collectAsStateWithLifecycle()
 
     val isLiquidMode by viewModel.isLiquidMode.collectAsStateWithLifecycle()
     val isPureViewerMode by viewModel.isPureViewerMode.collectAsStateWithLifecycle()
@@ -132,7 +152,28 @@ fun ReaderScreen(viewModel: PdfViewModel) {
     var noteInputText by remember { mutableStateOf("") }
 
     val activeWatermark by viewModel.activeWatermark.collectAsStateWithLifecycle()
+    val watermarkLogoBitmap by produceState<android.graphics.Bitmap?>(
+        initialValue = null,
+        key1 = activeWatermark?.imagePath
+    ) {
+        val path = activeWatermark?.imagePath
+        value = if (!path.isNullOrBlank()) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val f = java.io.File(path)
+                    if (f.exists() && f.length() > 0L) {
+                        android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+                    } else null
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        } else null
+    }
     var showWatermarkDialog by remember { mutableStateOf(false) }
+    var showPageNumberingDialog by remember { mutableStateOf(false) }
+    var showSaveAnnotatedDialog by remember { mutableStateOf(false) }
+    var isSavingAnnotatedPdf by remember { mutableStateOf(false) }
 
     var showTextBoxDialog by remember { mutableStateOf(false) }
     var pendingTextBoxPosition by remember { mutableStateOf<Offset?>(null) }
@@ -151,7 +192,11 @@ fun ReaderScreen(viewModel: PdfViewModel) {
     var showSignaturePicker by remember { mutableStateOf(false) }
     var selectedSignatureJson by remember { mutableStateOf<String?>(null) }
     var selectedSignatureAnnId by remember { mutableStateOf<Long?>(null) }
+    var selectedAnnotationId by remember { mutableStateOf<Long?>(null) }
     val signatureDragOffsets = remember { mutableStateMapOf<Long, Offset>() }
+    val annDragOffsets = remember { mutableStateMapOf<Long, Offset>() }
+    var liveShapeStart by remember { mutableStateOf<Offset?>(null) }
+    var liveShapeEnd by remember { mutableStateOf<Offset?>(null) }
     var showOptionsMenu by remember { mutableStateOf(false) }
 
     // Clickable Header Title Menu + Real Storage Rename + Save Copy As fallback
@@ -175,11 +220,22 @@ fun ReaderScreen(viewModel: PdfViewModel) {
     var isPreparingShare by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
 
-    // Permanent Redaction Sanitization States
+    // Permanent Redaction Sanitization & Search-and-Redact States
     val redactCount = remember(annotations) { annotations.count { it.type == "REDACT" } }
     var showApplyRedactionDialog by remember { mutableStateOf(false) }
     var isApplyingRedaction by remember { mutableStateOf(false) }
     var redactionResultInfo by remember { mutableStateOf<PdfRedactionEngine.RedactionResult?>(null) }
+    var showSearchRedactDialog by remember { mutableStateOf(false) }
+    var redactionAuditSummary by remember { mutableStateOf<PdfRedactionEngine.RedactionAuditSummary?>(null) }
+
+    LaunchedEffect(showApplyRedactionDialog, currentDoc?.id, redactCount) {
+        if (showApplyRedactionDialog && currentDoc != null) {
+            redactionAuditSummary = null
+            viewModel.auditPendingRedactions(currentDoc!!) { audit ->
+                redactionAuditSummary = audit
+            }
+        }
+    }
 
     // Text Selection State (normalized glyph indices inside currentPageTextLayout)
     var selectionRange by remember(currentDoc?.id, currentPage) { mutableStateOf<IntRange?>(null) }
@@ -248,7 +304,11 @@ fun ReaderScreen(viewModel: PdfViewModel) {
         offsetX = 0f
         offsetY = 0f
         selectedSignatureAnnId = null
+        selectedAnnotationId = null
         signatureDragOffsets.clear()
+        annDragOffsets.clear()
+        liveShapeStart = null
+        liveShapeEnd = null
         selectionRange = null
         selectionUnavailableNotice = null
         viewModel.renderPage(currentPage)
@@ -534,7 +594,7 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                     )
                                     DropdownMenuItem(
                                         text = { Text(if (ttsIsPlaying) "Stop Read Aloud" else "Read Aloud (TTS)", color = AcrobatTextPrimary) },
-                                        leadingIcon = { Icon(if (ttsIsPlaying) Icons.Default.VolumeUp else Icons.Default.VolumeMute, contentDescription = null, tint = CrimsonAccent) },
+                                        leadingIcon = { Icon(if (ttsIsPlaying) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeMute, contentDescription = null, tint = CrimsonAccent) },
                                         onClick = {
                                             showOptionsMenu = false
                                             if (ttsIsPlaying) viewModel.stopReadAloud() else viewModel.startReadAloud()
@@ -550,10 +610,28 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                     )
                                     DropdownMenuItem(
                                         text = { Text("Watermark Document", color = AcrobatTextPrimary) },
-                                        leadingIcon = { Icon(Icons.Default.BrandingWatermark, contentDescription = null, tint = Color(0xFFA855F7)) },
+                                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.BrandingWatermark, contentDescription = null, tint = Color(0xFFA855F7)) },
                                         onClick = {
                                             showOptionsMenu = false
                                             showWatermarkDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Add Page Numbers...", color = AcrobatTextPrimary) },
+                                        leadingIcon = { Icon(Icons.Default.FormatListNumbered, contentDescription = null, tint = AdfElectricCyan) },
+                                        modifier = Modifier.testTag("menu_page_numbering"),
+                                        onClick = {
+                                            showOptionsMenu = false
+                                            showPageNumberingDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Save Annotated PDF...", color = AcrobatTextPrimary, fontWeight = FontWeight.Medium) },
+                                        leadingIcon = { Icon(Icons.Default.Save, contentDescription = null, tint = Color(0xFF10B981)) },
+                                        modifier = Modifier.testTag("menu_save_annotated_pdf"),
+                                        onClick = {
+                                            showOptionsMenu = false
+                                            showSaveAnnotatedDialog = true
                                         }
                                     )
                                     DropdownMenuItem(
@@ -564,12 +642,16 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                             val doc = currentDoc ?: return@DropdownMenuItem
                                             viewModel.convertPdfToImages(doc) { files ->
                                                 if (files.isNotEmpty()) {
-                                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", files.first())
-                                                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                                                        setDataAndType(uri, "image/*")
-                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    try {
+                                                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", files.first())
+                                                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                                                            setDataAndType(uri, "image/*")
+                                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                        }
+                                                        context.startActivity(Intent.createChooser(intent, "Open Converted Image"))
+                                                    } catch (e: Exception) {
+                                                        viewModel.postStatusMessage("Unable to open image: ${e.localizedMessage ?: "No viewer found"}")
                                                     }
-                                                    context.startActivity(Intent.createChooser(intent, "Open Converted Image"))
                                                 }
                                             }
                                         }
@@ -582,6 +664,17 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                             showShareSheet = true
                                         }
                                     )
+                                    if (!isPureViewerMode) {
+                                        DropdownMenuItem(
+                                            text = { Text("Find & Redact (Pattern Scan)...", color = AdfAmber, fontWeight = FontWeight.SemiBold) },
+                                            leadingIcon = { Icon(Icons.Default.FindReplace, contentDescription = null, tint = AdfAmber) },
+                                            modifier = Modifier.testTag("menu_find_redact"),
+                                            onClick = {
+                                                showOptionsMenu = false
+                                                showSearchRedactDialog = true
+                                            }
+                                        )
+                                    }
                                     if (redactCount > 0) {
                                         DropdownMenuItem(
                                             text = { Text("Apply Permanent Redaction ($redactCount)", color = Color(0xFFF43F5E), fontWeight = FontWeight.Bold) },
@@ -644,16 +737,25 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.padding(horizontal = 4.dp)
                                     )
-                                    IconButton(onClick = { viewModel.previousSearchMatch() }, modifier = Modifier.size(32.dp)) {
+                                    IconButton(
+                                        onClick = { viewModel.previousSearchMatch() },
+                                        modifier = Modifier.defaultMinSize(48.dp, 48.dp)
+                                    ) {
                                         Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous Match", tint = AcrobatTextPrimary)
                                     }
-                                    IconButton(onClick = { viewModel.nextSearchMatch() }, modifier = Modifier.size(32.dp)) {
+                                    IconButton(
+                                        onClick = { viewModel.nextSearchMatch() },
+                                        modifier = Modifier.defaultMinSize(48.dp, 48.dp)
+                                    ) {
                                         Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next Match", tint = AcrobatTextPrimary)
                                     }
                                 } else if (searchQuery.isNotBlank()) {
                                     Text("0 matches", color = AcrobatTextSecondary, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 4.dp))
                                 }
-                                IconButton(onClick = { viewModel.toggleSearch(false) }, modifier = Modifier.size(32.dp)) {
+                                IconButton(
+                                    onClick = { viewModel.toggleSearch(false) },
+                                    modifier = Modifier.defaultMinSize(48.dp, 48.dp)
+                                ) {
                                     Icon(Icons.Default.Close, contentDescription = "Close Search", tint = AcrobatTextSecondary)
                                 }
                             }
@@ -1000,6 +1102,7 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                                     selectionUnavailableNotice = null
                                                 }
                                                 selectedSignatureAnnId != null -> selectedSignatureAnnId = null
+                                                selectedAnnotationId != null -> selectedAnnotationId = null
                                                 else -> isBarsVisible = !isBarsVisible
                                             }
                                         }
@@ -1144,6 +1247,74 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                         currentDrawingPoints.clear()
                                     }
                                 )
+                            } else if (activeTool == AnnotationTool.RECTANGLE ||
+                                activeTool == AnnotationTool.CIRCLE ||
+                                activeTool == AnnotationTool.ARROW
+                            ) {
+                                detectDragGestures(
+                                    onDragStart = { startOffset ->
+                                        liveShapeStart = startOffset
+                                        liveShapeEnd = startOffset
+                                    },
+                                    onDrag = { change, _ ->
+                                        change.consume()
+                                        liveShapeEnd = change.position
+                                    },
+                                    onDragEnd = {
+                                        val sPx = liveShapeStart
+                                        val ePx = liveShapeEnd
+                                        liveShapeStart = null
+                                        liveShapeEnd = null
+                                        if (sPx != null && ePx != null) {
+                                            val s = pointerToFittedNormalized(sPx, fittedRect)
+                                            val e = pointerToFittedNormalized(ePx, fittedRect)
+                                            when (activeTool) {
+                                                AnnotationTool.RECTANGLE, AnnotationTool.CIRCLE -> {
+                                                    val minX = min(s.x, e.x)
+                                                    val minY = min(s.y, e.y)
+                                                    val w = max(abs(e.x - s.x), 0.04f).coerceAtMost(1f - minX)
+                                                    val h = max(abs(e.y - s.y), 0.04f).coerceAtMost(1f - minY)
+                                                    viewModel.addAnnotation(
+                                                        pageIndex = currentPage,
+                                                        type = if (activeTool == AnnotationTool.RECTANGLE) "RECTANGLE" else "CIRCLE",
+                                                        posX = minX,
+                                                        posY = minY,
+                                                        width = w,
+                                                        height = h,
+                                                        colorHex = activeColor,
+                                                        strokeWidth = activeStrokeWidth,
+                                                        opacity = activeOpacity
+                                                    )
+                                                }
+                                                AnnotationTool.ARROW -> {
+                                                    var dx = e.x - s.x
+                                                    var dy = e.y - s.y
+                                                    if (hypot(dx, dy) < 0.02f) {
+                                                        dx = 0.14f
+                                                        dy = 0f
+                                                    }
+                                                    viewModel.addAnnotation(
+                                                        pageIndex = currentPage,
+                                                        type = "ARROW",
+                                                        posX = s.x,
+                                                        posY = s.y,
+                                                        width = dx,
+                                                        height = dy,
+                                                        colorHex = activeColor,
+                                                        strokeWidth = activeStrokeWidth,
+                                                        opacity = activeOpacity
+                                                    )
+                                                }
+                                                else -> {}
+                                            }
+                                            hapticFeedback.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                        }
+                                    },
+                                    onDragCancel = {
+                                        liveShapeStart = null
+                                        liveShapeEnd = null
+                                    }
+                                )
                             } else if (activeTool == AnnotationTool.TEXT_SELECT) {
                                 detectDragGestures(
                                     onDragStart = { startOffset ->
@@ -1202,7 +1373,13 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                     )
 
                     // Canvas Vector Overlay for Saved Annotations, Text Selection Highlight + Live Stroke
-                    Canvas(modifier = Modifier.fillMaxSize()) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .semantics {
+                                contentDescription = "Document page ${currentPage + 1} annotation overlay with ${pageAnnotations.size} saved annotations"
+                            }
+                    ) {
                         val originX = fittedRect.left
                         val originY = fittedRect.top
                         val pageW = fittedRect.width.coerceAtLeast(1f)
@@ -1281,6 +1458,61 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                         )
                                     }
                                 }
+                                "RECTANGLE" -> {
+                                    val liveDrag = annDragOffsets[ann.id] ?: Offset.Zero
+                                    val x = originX + (ann.posX + liveDrag.x) * pageW
+                                    val y = originY + (ann.posY + liveDrag.y) * pageH
+                                    val w = ann.width.coerceAtLeast(0.02f) * pageW
+                                    val h = ann.height.coerceAtLeast(0.02f) * pageH
+                                    drawRect(
+                                        color = Color(ann.colorHex).copy(alpha = annAlpha),
+                                        topLeft = Offset(x, y),
+                                        size = androidx.compose.ui.geometry.Size(w, h),
+                                        style = Stroke(width = ann.strokeWidth.coerceIn(2f, 18f))
+                                    )
+                                }
+                                "CIRCLE" -> {
+                                    val liveDrag = annDragOffsets[ann.id] ?: Offset.Zero
+                                    val x = originX + (ann.posX + liveDrag.x) * pageW
+                                    val y = originY + (ann.posY + liveDrag.y) * pageH
+                                    val w = ann.width.coerceAtLeast(0.02f) * pageW
+                                    val h = ann.height.coerceAtLeast(0.02f) * pageH
+                                    drawOval(
+                                        color = Color(ann.colorHex).copy(alpha = annAlpha),
+                                        topLeft = Offset(x, y),
+                                        size = androidx.compose.ui.geometry.Size(w, h),
+                                        style = Stroke(width = ann.strokeWidth.coerceIn(2f, 18f))
+                                    )
+                                }
+                                "ARROW" -> {
+                                    val liveDrag = annDragOffsets[ann.id] ?: Offset.Zero
+                                    val sx = originX + (ann.posX + liveDrag.x) * pageW
+                                    val sy = originY + (ann.posY + liveDrag.y) * pageH
+                                    val ex = originX + (ann.posX + ann.width + liveDrag.x) * pageW
+                                    val ey = originY + (ann.posY + ann.height + liveDrag.y) * pageH
+                                    val arrowColor = Color(ann.colorHex).copy(alpha = annAlpha)
+                                    val sw = ann.strokeWidth.coerceIn(2.5f, 18f)
+                                    drawLine(
+                                        color = arrowColor,
+                                        start = Offset(sx, sy),
+                                        end = Offset(ex, ey),
+                                        strokeWidth = sw,
+                                        cap = androidx.compose.ui.graphics.StrokeCap.Round
+                                    )
+                                    val angle = atan2((ey - sy).toDouble(), (ex - sx).toDouble())
+                                    val headLen = (sw * 3.8f).coerceIn(14f, 44f)
+                                    val wingSpread = Math.toRadians(28.0)
+                                    val wing1 = Offset(
+                                        (ex - headLen * cos(angle - wingSpread)).toFloat(),
+                                        (ey - headLen * sin(angle - wingSpread)).toFloat()
+                                    )
+                                    val wing2 = Offset(
+                                        (ex - headLen * cos(angle + wingSpread)).toFloat(),
+                                        (ey - headLen * sin(angle + wingSpread)).toFloat()
+                                    )
+                                    drawLine(arrowColor, Offset(ex, ey), wing1, strokeWidth = sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                                    drawLine(arrowColor, Offset(ex, ey), wing2, strokeWidth = sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                                }
                                 "STICKY_NOTE" -> {
                                     val x = originX + ann.posX * pageW
                                     val y = originY + ann.posY * pageH
@@ -1291,8 +1523,9 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                     )
                                 }
                                 "STAMP" -> {
-                                    val x = originX + ann.posX * pageW
-                                    val y = originY + ann.posY * pageH
+                                    val liveDrag = annDragOffsets[ann.id] ?: Offset.Zero
+                                    val x = originX + (ann.posX + liveDrag.x) * pageW
+                                    val y = originY + (ann.posY + liveDrag.y) * pageH
                                     drawRoundRect(
                                         color = Color(ann.colorHex).copy(alpha = annAlpha),
                                         topLeft = Offset(x - 55f, y - 18f),
@@ -1303,58 +1536,91 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                 }
                                 "SIGNATURE", "TYPED_SIGNATURE" -> {
                                     val liveDrag = signatureDragOffsets[ann.id] ?: Offset.Zero
+                                    val sigMeta = PdfBoxVectorEngine.parseSignatureMetadata(ann.extraData)
+                                    val metaCaption = listOf(sigMeta.printedName.trim(), sigMeta.dateStamp.trim())
+                                        .filter { it.isNotEmpty() }
+                                        .joinToString(" • ")
+
                                     if (ann.textContent.isNotBlank()) {
                                         val x = originX + (ann.posX + liveDrag.x) * pageW
                                         val y = originY + (ann.posY + liveDrag.y) * pageH
-                                        drawContext.canvas.nativeCanvas.apply {
-                                            val sigPaint = android.graphics.Paint().apply {
-                                                color = ann.colorHex.toInt()
-                                                textSize = if (ann.strokeWidth > 10f) ann.strokeWidth else 26f
-                                                isAntiAlias = true
-                                                isFakeBoldText = true
-                                                typeface = android.graphics.Typeface.create("cursive", android.graphics.Typeface.ITALIC)
+                                        val textSizePx = if (ann.strokeWidth > 10f) ann.strokeWidth else 26f
+                                        val sigPaint = android.graphics.Paint().apply {
+                                            color = ann.colorHex.toInt()
+                                            textSize = textSizePx
+                                            isAntiAlias = true
+                                            isFakeBoldText = true
+                                            typeface = android.graphics.Typeface.create("cursive", android.graphics.Typeface.ITALIC)
+                                        }
+                                        val textWidth = sigPaint.measureText(ann.textContent)
+                                        val pivot = Offset(x + textWidth / 2f, y - textSizePx * 0.35f)
+                                        rotate(sigMeta.rotationDegrees, pivot) {
+                                            drawContext.canvas.nativeCanvas.apply {
+                                                drawText(ann.textContent, x, y, sigPaint)
+                                                val flourishPaint = android.graphics.Paint().apply {
+                                                    color = ann.colorHex.toInt()
+                                                    strokeWidth = 2.2f
+                                                    style = android.graphics.Paint.Style.STROKE
+                                                    isAntiAlias = true
+                                                }
+                                                val flourishPath = android.graphics.Path().apply {
+                                                    moveTo(x - 6f, y + 6f)
+                                                    quadTo(x + textWidth * 0.55f, y + 14f, x + textWidth + 14f, y + 4f)
+                                                }
+                                                drawPath(flourishPath, flourishPaint)
+                                                if (metaCaption.isNotBlank()) {
+                                                    val capPaint = android.graphics.Paint().apply {
+                                                        color = android.graphics.Color.DKGRAY
+                                                        textSize = (textSizePx * 0.42f).coerceIn(10f, 16f)
+                                                        isAntiAlias = true
+                                                    }
+                                                    drawText(metaCaption, x, y + 22f, capPaint)
+                                                }
                                             }
-                                            drawText(ann.textContent, x, y, sigPaint)
-                                            val textWidth = sigPaint.measureText(ann.textContent)
-                                            val flourishPaint = android.graphics.Paint().apply {
-                                                color = ann.colorHex.toInt()
-                                                strokeWidth = 2.2f
-                                                style = android.graphics.Paint.Style.STROKE
-                                                isAntiAlias = true
-                                            }
-                                            val flourishPath = android.graphics.Path().apply {
-                                                moveTo(x - 6f, y + 6f)
-                                                quadTo(x + textWidth * 0.55f, y + 14f, x + textWidth + 14f, y + 4f)
-                                            }
-                                            drawPath(flourishPath, flourishPaint)
                                         }
                                     } else if (ann.pointsJson.isNotBlank()) {
                                         val sigW = (if (ann.width > 0.05f) ann.width else 0.30f) * pageW
                                         val sigH = (if (ann.height > 0.03f) ann.height else 0.12f) * pageH
                                         val baseX = originX + (ann.posX + liveDrag.x) * pageW
                                         val baseY = originY + (ann.posY + liveDrag.y) * pageH
-                                        try {
-                                            val strokes = JSONArray(ann.pointsJson)
-                                            for (s in 0 until strokes.length()) {
-                                                val strokeArr = strokes.getJSONArray(s)
-                                                val path = Path()
-                                                for (p in 0 until strokeArr.length()) {
-                                                    val pt = strokeArr.getJSONObject(p)
-                                                    val px = baseX + pt.getDouble("x").toFloat() * sigW
-                                                    val py = baseY + pt.getDouble("y").toFloat() * sigH
-                                                    if (p == 0) path.moveTo(px, py) else path.lineTo(px, py)
-                                                }
-                                                drawPath(
-                                                    path = path,
-                                                    color = Color(ann.colorHex),
-                                                    style = Stroke(
-                                                        width = 2.5f,
-                                                        cap = androidx.compose.ui.graphics.StrokeCap.Round,
-                                                        join = androidx.compose.ui.graphics.StrokeJoin.Round
+                                        val pivot = Offset(baseX + sigW / 2f, baseY + sigH / 2f)
+                                        rotate(sigMeta.rotationDegrees, pivot) {
+                                            try {
+                                                val strokes = JSONArray(ann.pointsJson)
+                                                for (s in 0 until strokes.length()) {
+                                                    val strokeArr = strokes.getJSONArray(s)
+                                                    val path = Path()
+                                                    for (p in 0 until strokeArr.length()) {
+                                                        val pt = strokeArr.getJSONObject(p)
+                                                        val px = baseX + pt.getDouble("x").toFloat() * sigW
+                                                        val py = baseY + pt.getDouble("y").toFloat() * sigH
+                                                        if (p == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                                                    }
+                                                    drawPath(
+                                                        path = path,
+                                                        color = Color(ann.colorHex),
+                                                        style = Stroke(
+                                                            width = 2.5f,
+                                                            cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                                                            join = androidx.compose.ui.graphics.StrokeJoin.Round
+                                                        )
                                                     )
-                                                )
-                                            }
-                                        } catch (ignored: Exception) {}
+                                                }
+                                                if (metaCaption.isNotBlank()) {
+                                                    val capPaint = android.graphics.Paint().apply {
+                                                        color = android.graphics.Color.DKGRAY
+                                                        textSize = 12f
+                                                        isAntiAlias = true
+                                                    }
+                                                    drawContext.canvas.nativeCanvas.drawText(
+                                                        metaCaption,
+                                                        baseX,
+                                                        baseY + sigH + 14f,
+                                                        capPaint
+                                                    )
+                                                }
+                                            } catch (ignored: Exception) {}
+                                        }
                                     }
                                 }
                                 "WHITEOUT", "REDACT" -> {
@@ -1371,14 +1637,26 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                             }
                         }
 
-                        // 2. Render Live Watermark if configured
+                        // 2. Render Live Watermark if configured (honoring pageRangeSpec and positionPreset)
                         val wm = activeWatermark
-                        if (wm != null && (wm.applyToAllPages || currentPage == 0) && (wm.text.isNotBlank() || !wm.imagePath.isNullOrBlank())) {
-                            val wmLogoBmp = wm.imagePath?.let { p ->
-                                val f = java.io.File(p)
-                                if (f.exists() && f.length() > 0L) android.graphics.BitmapFactory.decodeFile(f.absolutePath) else null
+                        val wmAppliesToCurrentPage = wm != null && when {
+                            wm.pageRangeSpec.isNotBlank() ->
+                                PdfPageRangeParser.parseIndices(wm.pageRangeSpec, totalPages.coerceAtLeast(1)).contains(currentPage)
+                            else -> wm.applyToAllPages || currentPage == 0
+                        }
+                        if (wm != null && wmAppliesToCurrentPage && (wm.text.isNotBlank() || !wm.imagePath.isNullOrBlank())) {
+                            val wmLogoBmp = watermarkLogoBitmap?.takeIf { !it.isRecycled }
+                            val anchorX = when {
+                                wm.positionPreset.endsWith("LEFT") -> originX + pageW * 0.22f
+                                wm.positionPreset.endsWith("RIGHT") -> originX + pageW * 0.78f
+                                else -> originX + pageW * 0.50f
                             }
-                            rotate(-wm.rotationAngle, Offset(originX + pageW / 2f, originY + pageH / 2f)) {
+                            val anchorY = when {
+                                wm.positionPreset.startsWith("TOP") -> originY + pageH * 0.20f
+                                wm.positionPreset.startsWith("BOTTOM") -> originY + pageH * 0.80f
+                                else -> originY + pageH * 0.50f
+                            }
+                            rotate(-wm.rotationAngle, if (wm.isTiledPattern) Offset(originX + pageW / 2f, originY + pageH / 2f) else Offset(anchorX, anchorY)) {
                                 if (wmLogoBmp != null) {
                                     val logoPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG).apply {
                                         alpha = (wm.opacity * 255).toInt().coerceIn(15, 250)
@@ -1402,9 +1680,8 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                             }
                                         }
                                     } else {
-                                        val cx = originX + pageW / 2f
-                                        val cy = originY + if (wm.text.isNotBlank()) pageH * 0.44f else pageH / 2f
-                                        val dst = android.graphics.RectF(cx - drawW / 2f, cy - drawH / 2f, cx + drawW / 2f, cy + drawH / 2f)
+                                        val cy = if (wm.text.isNotBlank()) anchorY - drawH * 0.25f else anchorY
+                                        val dst = android.graphics.RectF(anchorX - drawW / 2f, cy - drawH / 2f, anchorX + drawW / 2f, cy + drawH / 2f)
                                         drawContext.canvas.nativeCanvas.drawBitmap(wmLogoBmp, null, dst, logoPaint)
                                     }
                                 }
@@ -1431,20 +1708,19 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                             }
                                         }
                                     } else {
-                                        val textY = if (wmLogoBmp != null) originY + pageH * 0.62f else originY + pageH / 2f
+                                        val textY = if (wmLogoBmp != null) anchorY + 42f else anchorY
                                         drawContext.canvas.nativeCanvas.drawText(
                                             wm.text,
-                                            originX + pageW / 2f,
+                                            anchorX,
                                             textY,
                                             wmPaint
                                         )
                                     }
                                 }
                             }
-                            wmLogoBmp?.recycle()
                         }
 
-                        // 3. Draw live stroke in progress
+                        // 3. Draw live stroke or shape preview in progress
                         if (currentDrawingPoints.size > 1) {
                             val livePath = Path()
                             currentDrawingPoints.forEachIndexed { idx, pt ->
@@ -1460,6 +1736,52 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                     join = androidx.compose.ui.graphics.StrokeJoin.Round
                                 )
                             )
+                        }
+
+                        val sLive = liveShapeStart
+                        val eLive = liveShapeEnd
+                        if (sLive != null && eLive != null) {
+                            val liveColor = Color(activeColor).copy(alpha = activeOpacity.coerceIn(0.25f, 1f))
+                            val sw = activeStrokeWidth.coerceIn(2.5f, 18f)
+                            when (activeTool) {
+                                AnnotationTool.RECTANGLE -> {
+                                    drawRect(
+                                        color = liveColor,
+                                        topLeft = Offset(min(sLive.x, eLive.x), min(sLive.y, eLive.y)),
+                                        size = androidx.compose.ui.geometry.Size(abs(eLive.x - sLive.x).coerceAtLeast(8f), abs(eLive.y - sLive.y).coerceAtLeast(8f)),
+                                        style = Stroke(width = sw)
+                                    )
+                                }
+                                AnnotationTool.CIRCLE -> {
+                                    drawOval(
+                                        color = liveColor,
+                                        topLeft = Offset(min(sLive.x, eLive.x), min(sLive.y, eLive.y)),
+                                        size = androidx.compose.ui.geometry.Size(abs(eLive.x - sLive.x).coerceAtLeast(8f), abs(eLive.y - sLive.y).coerceAtLeast(8f)),
+                                        style = Stroke(width = sw)
+                                    )
+                                }
+                                AnnotationTool.ARROW -> {
+                                    drawLine(liveColor, sLive, eLive, strokeWidth = sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                                    val ang = atan2((eLive.y - sLive.y).toDouble(), (eLive.x - sLive.x).toDouble())
+                                    val headLen = (sw * 3.8f).coerceIn(14f, 44f)
+                                    val spread = Math.toRadians(28.0)
+                                    drawLine(
+                                        liveColor,
+                                        eLive,
+                                        Offset((eLive.x - headLen * cos(ang - spread)).toFloat(), (eLive.y - headLen * sin(ang - spread)).toFloat()),
+                                        strokeWidth = sw,
+                                        cap = androidx.compose.ui.graphics.StrokeCap.Round
+                                    )
+                                    drawLine(
+                                        liveColor,
+                                        eLive,
+                                        Offset((eLive.x - headLen * cos(ang + spread)).toFloat(), (eLive.y - headLen * sin(ang + spread)).toFloat()),
+                                        strokeWidth = sw,
+                                        cap = androidx.compose.ui.graphics.StrokeCap.Round
+                                    )
+                                }
+                                else -> {}
+                            }
                         }
                     }
 
@@ -1586,12 +1908,35 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                     }
                                 }
                             } else if (ann.type == "STAMP") {
-                                val stampX = with(density) { (fittedRect.left + ann.posX * fittedRect.width).toDp() } - 55.dp
-                                val stampY = with(density) { (fittedRect.top + ann.posY * fittedRect.height).toDp() } - 18.dp
+                                val liveDrag = annDragOffsets[ann.id] ?: Offset.Zero
+                                val stampX = with(density) { (fittedRect.left + (ann.posX + liveDrag.x) * fittedRect.width).toDp() } - 55.dp
+                                val stampY = with(density) { (fittedRect.top + (ann.posY + liveDrag.y) * fittedRect.height).toDp() } - 18.dp
                                 Box(
                                     modifier = Modifier
                                         .offset(x = stampX, y = stampY)
-                                        .size(110.dp, 36.dp),
+                                        .size(110.dp, 36.dp)
+                                        .pointerInput(ann.id, fittedRect, activeTool) {
+                                            if (activeTool == AnnotationTool.NONE) {
+                                                detectTapGestures(onTap = { selectedAnnotationId = if (selectedAnnotationId == ann.id) null else ann.id })
+                                            }
+                                        }
+                                        .pointerInput(ann.id, fittedRect, activeTool) {
+                                            if (activeTool == AnnotationTool.NONE) {
+                                                detectDragGestures(
+                                                    onDragStart = { selectedAnnotationId = ann.id; annDragOffsets[ann.id] = Offset.Zero },
+                                                    onDrag = { change, drag ->
+                                                        change.consume()
+                                                        val cur = annDragOffsets[ann.id] ?: Offset.Zero
+                                                        annDragOffsets[ann.id] = Offset(cur.x + drag.x / fittedRect.width.coerceAtLeast(1f), cur.y + drag.y / fittedRect.height.coerceAtLeast(1f))
+                                                    },
+                                                    onDragEnd = {
+                                                        val d = annDragOffsets.remove(ann.id) ?: Offset.Zero
+                                                        viewModel.updateAnnotation(ann.copy(posX = (ann.posX + d.x).coerceIn(0.05f, 0.95f), posY = (ann.posY + d.y).coerceIn(0.05f, 0.95f)))
+                                                    },
+                                                    onDragCancel = { annDragOffsets.remove(ann.id) }
+                                                )
+                                            }
+                                        },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
@@ -1602,6 +1947,80 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                         ),
                                         color = Color(ann.colorHex)
                                     )
+                                }
+                            } else if (ann.type == "RECTANGLE" || ann.type == "CIRCLE" || ann.type == "ARROW") {
+                                val liveDrag = annDragOffsets[ann.id] ?: Offset.Zero
+                                val minXNorm = if (ann.type == "ARROW") min(ann.posX, ann.posX + ann.width) else ann.posX
+                                val minYNorm = if (ann.type == "ARROW") min(ann.posY, ann.posY + ann.height) else ann.posY
+                                val wNorm = abs(ann.width).coerceAtLeast(0.05f)
+                                val hNorm = abs(ann.height).coerceAtLeast(0.05f)
+                                val leftDp = with(density) { (fittedRect.left + (minXNorm + liveDrag.x) * fittedRect.width).toDp() }
+                                val topDp = with(density) { (fittedRect.top + (minYNorm + liveDrag.y) * fittedRect.height).toDp() }
+                                val boxW = with(density) { (wNorm * fittedRect.width).toDp() }.coerceAtLeast(48.dp)
+                                val boxH = with(density) { (hNorm * fittedRect.height).toDp() }.coerceAtLeast(48.dp)
+                                val isSelShape = selectedAnnotationId == ann.id
+                                Box(
+                                    modifier = Modifier
+                                        .offset(x = leftDp, y = topDp)
+                                        .size(boxW, boxH)
+                                        .then(
+                                            if (isSelShape) Modifier.border(1.5.dp, AdfElectricCyan, RoundedCornerShape(4.dp))
+                                            else Modifier
+                                        )
+                                        .pointerInput(ann.id, activeTool) {
+                                            if (activeTool == AnnotationTool.NONE || activeTool == AnnotationTool.RECTANGLE || activeTool == AnnotationTool.CIRCLE || activeTool == AnnotationTool.ARROW) {
+                                                detectTapGestures(onTap = {
+                                                    selectedAnnotationId = if (selectedAnnotationId == ann.id) null else ann.id
+                                                })
+                                            }
+                                        }
+                                        .pointerInput(ann.id, fittedRect, activeTool) {
+                                            if (activeTool == AnnotationTool.NONE) {
+                                                detectDragGestures(
+                                                    onDragStart = { selectedAnnotationId = ann.id; annDragOffsets[ann.id] = Offset.Zero },
+                                                    onDrag = { change, drag ->
+                                                        change.consume()
+                                                        val cur = annDragOffsets[ann.id] ?: Offset.Zero
+                                                        annDragOffsets[ann.id] = Offset(
+                                                            cur.x + drag.x / fittedRect.width.coerceAtLeast(1f),
+                                                            cur.y + drag.y / fittedRect.height.coerceAtLeast(1f)
+                                                        )
+                                                    },
+                                                    onDragEnd = {
+                                                        val d = annDragOffsets.remove(ann.id) ?: Offset.Zero
+                                                        viewModel.updateAnnotation(
+                                                            ann.copy(
+                                                                posX = (ann.posX + d.x).coerceIn(0f, 0.95f),
+                                                                posY = (ann.posY + d.y).coerceIn(0f, 0.95f)
+                                                            )
+                                                        )
+                                                    },
+                                                    onDragCancel = { annDragOffsets.remove(ann.id) }
+                                                )
+                                            }
+                                        }
+                                        .testTag("shape_overlay_${ann.id}")
+                                )
+                                if (isSelShape) {
+                                    Surface(
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = Color(0xF20F172A),
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, AdfElectricCyan.copy(alpha = 0.7f)),
+                                        shadowElevation = 6.dp,
+                                        modifier = Modifier.offset(x = leftDp.coerceAtLeast(8.dp), y = (topDp - 48.dp).coerceAtLeast(4.dp))
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 6.dp)) {
+                                            Text(ann.type, color = AdfElectricCyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 4.dp))
+                                            IconButton(
+                                                onClick = {
+                                                    viewModel.deleteAnnotation(ann.id)
+                                                    selectedAnnotationId = null
+                                                }
+                                            ) {
+                                                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete Shape", tint = Color(0xFFEF4444), modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    }
                                 }
                             } else if (ann.type == "TEXT_BOX") {
                                 val boxX = with(density) { (fittedRect.left + ann.posX * fittedRect.width).toDp() }
@@ -1793,11 +2212,12 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                         .testTag("movable_signature_${ann.id}")
                                 )
 
-                                // Floating Resize + Delete Bar above/below selected signature
+                                // Floating Resize + Rotate + Delete Bar above/below selected signature
                                 if (isSelected) {
+                                    val sigMeta = PdfBoxVectorEngine.parseSignatureMetadata(ann.extraData)
                                     val barAbove = (ann.posY + liveDrag.y) > 0.14f
                                     val barOffsetY = if (barAbove) (boxY - 52.dp).coerceAtLeast(4.dp) else (boxY + boxH + 4.dp)
-                                    val maxBarX = (with(density) { pageSizePx.width.toDp() } - 216.dp).coerceAtLeast(8.dp)
+                                    val maxBarX = (with(density) { pageSizePx.width.toDp() } - 280.dp).coerceAtLeast(8.dp)
                                     val barOffsetX = boxX.coerceIn(8.dp, maxBarX)
                                     Surface(
                                         shape = RoundedCornerShape(24.dp),
@@ -1824,13 +2244,28 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                             ) {
                                                 Icon(Icons.Default.Remove, contentDescription = "Shrink signature", tint = Color.White, modifier = Modifier.size(18.dp))
                                             }
-                                            Text(
-                                                text = "Drag",
-                                                color = AdfElectricCyan,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.padding(horizontal = 2.dp)
-                                            )
+                                            IconButton(
+                                                onClick = {
+                                                    val nextRot = ((sigMeta.rotationDegrees - 15f) + 360f) % 360f
+                                                    viewModel.updateAnnotation(
+                                                        ann.copy(extraData = PdfBoxVectorEngine.encodeSignatureMetadata(sigMeta.copy(rotationDegrees = nextRot)))
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("rotate_sig_ccw")
+                                            ) {
+                                                Icon(Icons.AutoMirrored.Filled.RotateLeft, contentDescription = "Rotate signature left", tint = AdfElectricCyan, modifier = Modifier.size(18.dp))
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    val nextRot = (sigMeta.rotationDegrees + 15f) % 360f
+                                                    viewModel.updateAnnotation(
+                                                        ann.copy(extraData = PdfBoxVectorEngine.encodeSignatureMetadata(sigMeta.copy(rotationDegrees = nextRot)))
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("rotate_sig_cw")
+                                            ) {
+                                                Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate signature right", tint = AdfElectricCyan, modifier = Modifier.size(18.dp))
+                                            }
                                             IconButton(
                                                 onClick = {
                                                     if (isTypedSig) {
@@ -1996,8 +2431,13 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                 }
             }
 
-            // Persistent Form Fill Overlay when Form Tool is active
+            // Persistent Form Fill Overlay when Form Tool is active (Native AcroForm + Freeform fields)
             if (activeTool == AnnotationTool.FORM_FIELD) {
+                val activeFittedRect = pageBitmaps[currentPage]?.let { bmp ->
+                    if (pageSizePx.width > 0 && pageSizePx.height > 0) {
+                        computeFittedPageRect(pageSizePx, bmp.width, bmp.height)
+                    } else null
+                }
                 FormFillOverlay(
                     isEditing = true,
                     persistedFields = pageAnnotations.filter { it.type == "FORM_FIELD" },
@@ -2015,8 +2455,44 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                     },
                     onUpdatePersistedField = { updated -> viewModel.updateAnnotation(updated) },
                     onDeletePersistedField = { id -> viewModel.deleteAnnotation(id) },
+                    acroFormState = acroFormState,
+                    acroFormDraftValues = acroFormDraftValues,
+                    currentPageIndex = currentPage,
+                    fittedPageRect = activeFittedRect,
+                    onAcroValueChanged = { qualifiedName, value ->
+                        viewModel.updateAcroFormDraftValue(qualifiedName, value)
+                    },
+                    onResetAcroForm = {
+                        currentDoc?.let { viewModel.resetAcroForm(it) }
+                    },
+                    onSaveAcroForm = { flatten ->
+                        currentDoc?.let { doc ->
+                            viewModel.saveAcroForm(doc, flatten = flatten, overwriteOriginal = !flatten)
+                        }
+                    },
                     onClose = { viewModel.setActiveTool(AnnotationTool.NONE) }
                 )
+            }
+
+            // Done Placing Signature floating pill so repeated tap-to-place exits cleanly
+            if (activeTool == AnnotationTool.SIGNATURE) {
+                Button(
+                    onClick = { viewModel.setActiveTool(AnnotationTool.NONE) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AdfElectricCyan,
+                        contentColor = AdfMidnightBackground
+                    ),
+                    shape = RoundedCornerShape(24.dp),
+                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 14.dp)
+                        .testTag("done_placing_signature_button")
+                ) {
+                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Done Placing Signature", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
             }
 
             // Mode hint or honest scanned-page unavailability notice
@@ -2121,12 +2597,16 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                             viewModel.performSearch(query)
                         },
                         onShareText = {
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_TEXT, selectedString)
-                                putExtra(Intent.EXTRA_SUBJECT, "Excerpt from ${currentDoc?.title ?: "Document"}")
+                            try {
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, selectedString)
+                                    putExtra(Intent.EXTRA_SUBJECT, "Excerpt from ${currentDoc?.title ?: "Document"}")
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "Share Selected Text"))
+                            } catch (e: Exception) {
+                                viewModel.postStatusMessage("No app available to share text")
                             }
-                            context.startActivity(Intent.createChooser(sendIntent, "Share Selected Text"))
                         },
                         onClear = {
                             selectionRange = null
@@ -2168,7 +2648,7 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = if (ttsIsPlaying) Icons.Default.GraphicEq else Icons.Default.VolumeMute,
+                                imageVector = if (ttsIsPlaying) Icons.Default.GraphicEq else Icons.AutoMirrored.Filled.VolumeMute,
                                 contentDescription = null,
                                 tint = Color.White,
                                 modifier = Modifier.size(20.dp)
@@ -2211,7 +2691,7 @@ fun ReaderScreen(viewModel: PdfViewModel) {
 
                         IconButton(
                             onClick = { viewModel.stopReadAloud() },
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.defaultMinSize(48.dp, 48.dp)
                         ) {
                             Icon(Icons.Default.Close, contentDescription = "Stop", tint = AcrobatTextMuted)
                         }
@@ -2219,28 +2699,51 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                 }
             }
 
-            // Floating Permanent Redaction Action Pill when REDACT boxes exist and selection bar is inactive
-            if (redactCount > 0 && selectionRange == null && !isPureViewerMode) {
-                Button(
-                    onClick = { showApplyRedactionDialog = true },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFFDC2626),
-                        contentColor = Color.White
-                    ),
-                    shape = RoundedCornerShape(24.dp),
-                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp),
+            // Floating Search-and-Redact & Permanent Redaction Action Bar when REDACT boxes exist or REDACT tool active
+            if ((redactCount > 0 || activeTool == AnnotationTool.REDACT) && selectionRange == null && !isPureViewerMode) {
+                Row(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = 14.dp)
-                        .testTag("apply_redaction_button")
+                        .padding(bottom = 14.dp, start = 12.dp, end = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Apply Permanent Redaction ($redactCount)",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    if (activeTool == AnnotationTool.REDACT) {
+                        Button(
+                            onClick = { showSearchRedactDialog = true },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AdfAmber,
+                                contentColor = Color.Black
+                            ),
+                            shape = RoundedCornerShape(24.dp),
+                            elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp),
+                            modifier = Modifier.testTag("reader_find_redact_button")
+                        ) {
+                            Icon(Icons.Default.FindReplace, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Find & Redact", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (redactCount > 0) {
+                        Button(
+                            onClick = { showApplyRedactionDialog = true },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFDC2626),
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(24.dp),
+                            elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp),
+                            modifier = Modifier.testTag("apply_redaction_button")
+                        ) {
+                            Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Apply Permanent Redaction ($redactCount)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2879,7 +3382,11 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                     isPreparingShare = false
                     result.onSuccess { prepared ->
                         showShareSheet = false
-                        context.startActivity(ShareCoordinator.buildShareIntent(context, prepared))
+                        try {
+                            context.startActivity(ShareCoordinator.buildShareIntent(context, prepared))
+                        } catch (e: Exception) {
+                            viewModel.postStatusMessage("No app available to share document")
+                        }
                     }.onFailure { err ->
                         viewModel.postStatusMessage(err.localizedMessage ?: "Failed to prepare share file")
                     }
@@ -2931,6 +3438,36 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                    redactionAuditSummary?.let { audit ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = AcrobatDarkSurface,
+                            modifier = Modifier.fillMaxWidth().testTag("redaction_audit_summary_box")
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Pre-Redaction Security Audit", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = AdfElectricCyan)
+                                Text(
+                                    text = "Metadata keys to strip: ${if (audit.presentInfoKeys.isEmpty()) "None" else audit.presentInfoKeys.joinToString(", ")} • XMP: ${if (audit.hasXmpPacket) "Present (will scrub)" else "None"}",
+                                    fontSize = 11.sp,
+                                    color = AcrobatTextSecondary
+                                )
+                                Text(
+                                    text = "Interactive layers to strip: ${audit.acroFormFieldCount} AcroForm field(s), ${audit.embeddedAnnotationCount} annotation(s)",
+                                    fontSize = 11.sp,
+                                    color = AcrobatTextSecondary
+                                )
+                                if (audit.matchedSnippets.isNotEmpty()) {
+                                    Text(
+                                        text = "Detected text in boxes: ${audit.matchedSnippets.take(3).joinToString(" | ")}",
+                                        fontSize = 11.sp,
+                                        color = AdfAmber,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Text(
                         text = "• Redacted pages are converted into flattened lossless raster images, permanently destroying underlying text operators, links, and vector layers inside those pages (selectable text on redacted pages will no longer exist).",
                         color = AcrobatTextSecondary,
@@ -2996,6 +3533,22 @@ fun ReaderScreen(viewModel: PdfViewModel) {
         )
     }
 
+    // Search-and-Redact Dialog (Feature 5)
+    if (showSearchRedactDialog && currentDoc != null) {
+        SearchAndRedactDialog(
+            currentPage = currentPage,
+            onDismiss = { showSearchRedactDialog = false },
+            onScan = { query, preset, currentPageOnly, callback ->
+                viewModel.findRedactionMatches(query, preset, currentPageOnly, callback)
+            },
+            onQueueSelected = { selectedMatches ->
+                viewModel.queueSearchRedactionMatches(selectedMatches) {
+                    showSearchRedactDialog = false
+                }
+            }
+        )
+    }
+
     // Post-Redaction Verification Summary Dialog
     redactionResultInfo?.let { res ->
         AlertDialog(
@@ -3042,6 +3595,108 @@ fun ReaderScreen(viewModel: PdfViewModel) {
             }
         )
     }
+
+    // Lossless Vector Page Numbering Dialog (Feature 26)
+    if (showPageNumberingDialog && currentDoc != null) {
+        PageNumberingDialog(
+            totalPages = totalPages.coerceAtLeast(1),
+            onDismiss = { showPageNumberingDialog = false },
+            onApply = { options, overwriteOriginal ->
+                viewModel.applyPageNumbering(
+                    doc = currentDoc!!,
+                    options = options,
+                    overwriteOriginal = overwriteOriginal
+                )
+            }
+        )
+    }
+
+    // Save Annotated PDF Dialog (Feature 2/3/4: Vector Editable Copy vs Overwrite vs Flattened)
+    if (showSaveAnnotatedDialog && currentDoc != null) {
+        val doc = currentDoc!!
+        AlertDialog(
+            onDismissRequest = { if (!isSavingAnnotatedPdf) showSaveAnnotatedDialog = false },
+            containerColor = AcrobatDarkSurfaceElevated,
+            title = { Text("Save Annotated PDF", fontWeight = FontWeight.Bold, color = AcrobatTextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "${annotations.size} annotation(s) & signature(s) ready to embed as real PDF objects.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AcrobatTextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Button(
+                        onClick = {
+                            isSavingAnnotatedPdf = true
+                            viewModel.saveDocumentWithAnnotations(
+                                doc = doc,
+                                overwriteOriginal = false,
+                                flattenAnnotations = false
+                            ) {
+                                isSavingAnnotatedPdf = false
+                                showSaveAnnotatedDialog = false
+                            }
+                        },
+                        enabled = !isSavingAnnotatedPdf,
+                        colors = ButtonDefaults.buttonColors(containerColor = AdfElectricCyan, contentColor = AdfMidnightBackground),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("save_annotated_copy_button")
+                    ) {
+                        Text("Save New Editable Vector Copy", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            isSavingAnnotatedPdf = true
+                            viewModel.saveDocumentWithAnnotations(
+                                doc = doc,
+                                overwriteOriginal = true,
+                                flattenAnnotations = false
+                            ) {
+                                isSavingAnnotatedPdf = false
+                                showSaveAnnotatedDialog = false
+                            }
+                        },
+                        enabled = !isSavingAnnotatedPdf,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("save_annotated_overwrite_button")
+                    ) {
+                        Text("Overwrite Original PDF (Editable)", color = Color(0xFFF59E0B), fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            isSavingAnnotatedPdf = true
+                            viewModel.saveDocumentWithAnnotations(
+                                doc = doc,
+                                overwriteOriginal = false,
+                                flattenAnnotations = true
+                            ) {
+                                isSavingAnnotatedPdf = false
+                                showSaveAnnotatedDialog = false
+                            }
+                        },
+                        enabled = !isSavingAnnotatedPdf,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("save_annotated_flattened_button")
+                    ) {
+                        Text("Save Flattened (Read-Only) Copy", color = AcrobatTextPrimary)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(
+                    onClick = { showSaveAnnotatedDialog = false },
+                    enabled = !isSavingAnnotatedPdf
+                ) {
+                    Text("Cancel", color = AcrobatTextSecondary)
+                }
+            }
+        )
+    }
 }
 
 /**
@@ -3073,7 +3728,8 @@ fun CrystallineGlossyBackButton(
             ),
             shadowElevation = 8.dp,
             modifier = modifier
-                .size(42.dp)
+                .minimumInteractiveComponentSize()
+                .size(48.dp)
                 .testTag("reader_back_button")
         ) {
             Box(

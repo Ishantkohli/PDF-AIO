@@ -66,39 +66,46 @@ fun BootupShowcaseScreen(
     val context = LocalContext.current
     val activity = context as? Activity
 
-    // Lock display to 60 FPS during bootup
-    DisposableEffect(Unit) {
+    val maxHardwareFps by DisplayRefreshRateManager.maxHardwareFps.collectAsStateWithLifecycle()
+    val currentRefreshRate by DisplayRefreshRateManager.currentRefreshRate.collectAsStateWithLifecycle()
+    val liveFps by com.example.data.fps.FpsMonitor.fps.collectAsStateWithLifecycle()
+
+    // Ensure OS-respecting or user-preferred frame pacing (60 / 90 / 120+ FPS)
+    LaunchedEffect(Unit) {
         if (activity != null) {
-            DisplayRefreshRateManager.lock60Fps(activity)
+            DisplayRefreshRateManager.applyPreferredOrNative(activity)
         }
-        onDispose {
-            if (activity != null) {
-                DisplayRefreshRateManager.unlockMaxRefreshRate(activity)
+    }
+
+    val hasFinished = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val finishShowcaseOnce = remember(onFinishBootup) {
+        {
+            if (hasFinished.compareAndSet(false, true)) {
+                onFinishBootup()
             }
         }
     }
 
-    val maxHardwareFps by DisplayRefreshRateManager.maxHardwareFps.collectAsStateWithLifecycle()
-
-    // STRICT 60 FPS FRAME TICKER (16.66ms per frame tick)
-    var frameCount by remember { mutableIntStateOf(0) }
-    val totalShowcaseFrames = 600 // ~10 seconds at 60 FPS
+    // VSYNC time-normalized showcase progression (~9.5 seconds across any display Hz)
+    var animSeconds by remember { mutableFloatStateOf(0f) }
+    val totalShowcaseDurationSec = 9.5f
 
     LaunchedEffect(Unit) {
-        val targetFrameDurationMs = 16L // 60 FPS lock
+        var firstFrameNanos = 0L
         while (isActive) {
-            val startTime = System.currentTimeMillis()
-            frameCount++
-            if (frameCount >= totalShowcaseFrames) {
-                // Auto finish and transition to Home with high FPS unlocked
-                onFinishBootup()
+            androidx.compose.runtime.withFrameNanos { frameNanos ->
+                if (firstFrameNanos == 0L) firstFrameNanos = frameNanos
+                animSeconds = ((frameNanos - firstFrameNanos) / 1_000_000_000f).coerceAtLeast(0f)
+            }
+            if (animSeconds >= totalShowcaseDurationSec) {
+                finishShowcaseOnce()
                 break
             }
-            val elapsed = System.currentTimeMillis() - startTime
-            val sleepMs = (targetFrameDurationMs - elapsed).coerceAtLeast(1L)
-            delay(sleepMs)
         }
     }
+
+    val normalizedProgress = (animSeconds / totalShowcaseDurationSec).coerceIn(0f, 1f)
+    val frameCount = (normalizedProgress * 600f)
 
     // Determine current showcase stage based on frame count (each stage is 100 frames = 1.66s at 60 FPS)
     val currentStageIndex = when {
@@ -110,13 +117,13 @@ fun BootupShowcaseScreen(
         else -> 5             // Ready & Unlock High FPS
     }
 
-    val features = remember {
+    val features = remember(maxHardwareFps) {
         listOf(
             ShowcaseFeature(
                 stageNumber = 1,
                 title = "Hardware-Accelerated PDF Engine",
                 badge = "CORE ARCHITECTURE",
-                subtitle = "Fluid, responsive PDF viewing supporting up to 165Hz screens",
+                subtitle = "Fluid, responsive PDF viewing supporting up to ${maxHardwareFps}Hz screens",
                 icon = Icons.Default.PictureAsPdf,
                 accentColor = Color(0xFF00E5FF),
                 capabilities = listOf(
@@ -244,7 +251,7 @@ fun BootupShowcaseScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "60 FPS [LOCKED]",
+                            text = "${liveFps} FPS • ${currentRefreshRate}Hz",
                             color = Color(0xFF38BDF8),
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp,
@@ -253,7 +260,7 @@ fun BootupShowcaseScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "• 16.6ms",
+                            text = "• OS SYNC",
                             color = AcrobatTextMuted,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace
@@ -263,7 +270,7 @@ fun BootupShowcaseScreen(
 
                 // Skip Button
                 TextButton(
-                    onClick = onFinishBootup,
+                    onClick = finishShowcaseOnce,
                     modifier = Modifier.testTag("skip_bootup_button")
                 ) {
                     Text(
@@ -366,7 +373,7 @@ fun BootupShowcaseScreen(
                     // Real-time Kernel Telemetry Line
                     val terminalStatus = when {
                         frameCount < 40 -> "KERNEL: PDF (AIO) v${com.example.BuildConfig.VERSION_NAME} ENGINE ONLINE"
-                        frameCount < 100 -> "DISPLAY: 165Hz VARIABLE REFRESH RATE DETECTED"
+                        frameCount < 100 -> "DISPLAY: ${currentRefreshRate}Hz / MAX ${maxHardwareFps}Hz REFRESH RATE DETECTED"
                         frameCount < 180 -> "CONVERTER: 10 LOCAL ENGINES LOADED"
                         frameCount < 260 -> "EDITOR: WHITEOUT & INLINE TEXT ENGINE READY"
                         frameCount < 340 -> "SECURITY: ENCRYPTED SIGNATURE VAULT ACTIVE"
@@ -389,7 +396,7 @@ fun BootupShowcaseScreen(
                                 modifier = Modifier
                                     .size(6.dp)
                                     .clip(CircleShape)
-                                    .background(if ((frameCount / 6) % 2 == 0) Color(0xFF00E5FF) else Color.Transparent)
+                                    .background(if ((animSeconds * 4f).toInt() % 2 == 0) Color(0xFF00E5FF) else Color.Transparent)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
@@ -535,13 +542,13 @@ fun BootupShowcaseScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Column {
                                 Text(
-                                    text = "Device Display Target: Up to ${maxHardwareFps}Hz",
+                                    text = "Device Display: ${currentRefreshRate}Hz (Max ${maxHardwareFps}Hz)",
                                     color = Color.White,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Ready to unlock 60 / 90 / 120 / 165 FPS on entry",
+                                    text = "Smoothly paced at 60 / 90 / 120+ FPS",
                                     color = Color(0xFF38BDF8),
                                     fontSize = 10.sp
                                 )
@@ -556,7 +563,7 @@ fun BootupShowcaseScreen(
                                 .clip(RoundedCornerShape(3.dp))
                                 .background(Color(0xFF1E293B))
                         ) {
-                            val progress = (frameCount.toFloat() / totalShowcaseFrames.toFloat()).coerceIn(0f, 1f)
+                            val progress = normalizedProgress
                             Box(
                                 modifier = Modifier
                                     .fillMaxHeight()
@@ -573,7 +580,7 @@ fun BootupShowcaseScreen(
 
                 // Primary Enter / Get Started Button
                 Button(
-                    onClick = onFinishBootup,
+                    onClick = finishShowcaseOnce,
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color(0xFF0284C7)
@@ -591,7 +598,7 @@ fun BootupShowcaseScreen(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = "Enter PDF (AIO) (Unlock Max ${maxHardwareFps} FPS)",
+                        text = "Enter PDF (AIO)",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp

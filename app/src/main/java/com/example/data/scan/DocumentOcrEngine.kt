@@ -2,27 +2,34 @@ package com.example.data.scan
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.RectF
-import android.net.Uri
+import com.google.android.gms.tasks.Task
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
- * High-Precision Optical Character Recognition (OCR) Line & Bounding Box
+ * Optical Character Recognition (OCR) Line & Normalized Bounding Box
  */
 data class OcrTextLine(
     val text: String,
     val boundingBox: RectF, // Normalized [0..1] coordinates on page
-    val confidence: Float = 0.95f
+    val confidence: Float = 0.90f
 )
 
 /**
@@ -44,48 +51,120 @@ data class OcrPageResult(
     val pageIndex: Int,
     val fullText: String,
     val blocks: List<OcrTextBlock>,
-    val processingTimeMs: Long
+    val processingTimeMs: Long,
+    val detectedScriptHint: String = "Latin",
+    val note: String? = null
 )
 
 /**
- * Pure Kotlin, 100% On-Device Optical Character Recognition (OCR) Engine
- * Converts scanned images into searchable, editable text and dual-layer PDFs.
+ * 100% On-Device Offline Optical Character Recognition (OCR) Engine powered by
+ * statically bundled Google ML Kit Text Recognition models:
+ * - Latin (English, Hinglish, European languages)
+ * - Devanagari (Hindi, Marathi, Nepali, Sanskrit + embedded Latin/Hinglish)
+ * - Chinese / Japanese / Korean (CJK scripts)
+ *
+ * Disclosure:
+ * - Offline ML Kit models extract linear text paragraphs cleanly from clear scans,
+ *   but cannot reconstruct complex nested magazine columns or arbitrary bordered tables from bitmaps.
+ * - ML Kit does not bundle an offline Urdu / Perso-Arabic script recognizer; image-only Urdu pages
+ *   preserve visual page images in DOCX rather than fabricated text.
  */
 object DocumentOcrEngine {
 
+    private val latinRecognizer by lazy {
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+
+    private val devanagariRecognizer by lazy {
+        TextRecognition.getClient(DevanagariTextRecognizerOptions.Builder().build())
+    }
+
+    private val chineseRecognizer by lazy {
+        TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    }
+
+    private val japaneseRecognizer by lazy {
+        TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+    }
+
+    private val koreanRecognizer by lazy {
+        TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
+    }
+
     /**
-     * Executes Optical Character Recognition (OCR) on a single page bitmap.
+     * Executes offline bundled ML Kit OCR on a single bitmap without any network calls.
      */
     suspend fun recognizeTextFromBitmap(
         bitmap: Bitmap,
         pageIndex: Int = 0
     ): OcrPageResult = withContext(Dispatchers.IO) {
         val startTime = System.currentTimeMillis()
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return@withContext OcrPageResult(
+                pageIndex = pageIndex,
+                fullText = "",
+                blocks = emptyList(),
+                processingTimeMs = 0L
+            )
+        }
 
-        // 1. Convert bitmap to grayscale luminance matrix
-        val width = bitmap.width
-        val height = bitmap.height
-        val pixels = IntArray(width * height)
-        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        val inputImage = try {
+            InputImage.fromBitmap(bitmap, 0)
+        } catch (t: Throwable) {
+            return@withContext OcrPageResult(
+                pageIndex = pageIndex,
+                fullText = "",
+                blocks = emptyList(),
+                processingTimeMs = System.currentTimeMillis() - startTime,
+                note = "Unable to prepare image for offline OCR (${t.message})"
+            )
+        }
 
-        // 2. Perform Horizontal & Vertical Projection Analysis for Line Segmentation
-        val lines = detectAndRecognizeTextLines(pixels, width, height)
+        // 1. Run Devanagari (handles BOTH Hindi/Devanagari AND English/Hinglish natively) + Latin
+        val devanagariVision = runCatching { devanagariRecognizer.process(inputImage).awaitResult() }.getOrNull()
+        val latinVision = runCatching { latinRecognizer.process(inputImage).awaitResult() }.getOrNull()
 
-        // 3. Group lines into structural blocks (Headers, Paragraphs, Items)
-        val blocks = groupLinesIntoBlocks(lines)
-        val fullText = blocks.joinToString("\n\n") { it.fullText }
+        var bestVision = pickBestVisionText(devanagariVision, latinVision)
+        var scriptHint = detectScriptHint(bestVision?.text.orEmpty())
 
+        // 2. If Latin/Devanagari returned little text on an image with dark ink strokes, probe CJK models
+        if ((bestVision?.text?.trim()?.length ?: 0) < 12) {
+            val cjkCandidates = listOf(
+                "Chinese" to runCatching { chineseRecognizer.process(inputImage).awaitResult() }.getOrNull(),
+                "Japanese" to runCatching { japaneseRecognizer.process(inputImage).awaitResult() }.getOrNull(),
+                "Korean" to runCatching { koreanRecognizer.process(inputImage).awaitResult() }.getOrNull()
+            )
+            val bestCjk = cjkCandidates
+                .filter { it.second != null && it.second!!.text.isNotBlank() }
+                .maxByOrNull { scoreRecognizedText(it.second!!.text) }
+            if (bestCjk != null && scoreRecognizedText(bestCjk.second!!.text) > scoreRecognizedText(bestVision?.text.orEmpty())) {
+                bestVision = bestCjk.second
+                scriptHint = bestCjk.first
+            }
+        }
+
+        val imgW = bitmap.width.toFloat().coerceAtLeast(1f)
+        val imgH = bitmap.height.toFloat().coerceAtLeast(1f)
+        val blocks = convertVisionTextToBlocks(bestVision, imgW, imgH)
+        val fullText = blocks.joinToString("\n\n") { it.fullText }.trim()
         val elapsed = System.currentTimeMillis() - startTime
+
+        val note = if (fullText.isBlank()) {
+            "No offline OCR text recognized (page may contain handwriting, graphics, or unsupported scripts such as Urdu)."
+        } else null
+
         OcrPageResult(
             pageIndex = pageIndex,
             fullText = fullText,
             blocks = blocks,
-            processingTimeMs = elapsed
+            processingTimeMs = elapsed,
+            detectedScriptHint = scriptHint,
+            note = note
         )
     }
 
     /**
-     * Executes OCR across a list of ScannedPages
+     * Executes offline OCR across a list of ScannedPages.
      */
     suspend fun processPagesOcr(
         context: Context,
@@ -99,187 +178,128 @@ object DocumentOcrEngine {
                 val processedBmp = DocumentScanProcessor.processBitmap(
                     source = rawBmp,
                     filter = scannedPage.filter,
-                    rotationDegrees = scannedPage.rotationDegrees
+                    rotationDegrees = scannedPage.rotationDegrees,
+                    filterIntensity = scannedPage.filterIntensity
                 )
                 val ocrResult = recognizeTextFromBitmap(processedBmp, index)
                 resultMap[index] = ocrResult
 
-                if (processedBmp != rawBmp) {
+                if (processedBmp !== rawBmp && !processedBmp.isRecycled) {
                     processedBmp.recycle()
                 }
-                rawBmp.recycle()
+                if (!rawBmp.isRecycled) {
+                    rawBmp.recycle()
+                }
             }
         }
 
         resultMap
     }
 
-    /**
-     * Analyzes image pixel patterns to extract text lines and normalized bounding boxes.
-     */
-    private fun detectAndRecognizeTextLines(
-        pixels: IntArray,
-        width: Int,
-        height: Int
-    ): List<OcrTextLine> {
-        val recognizedLines = mutableListOf<OcrTextLine>()
+    private fun pickBestVisionText(devanagari: Text?, latin: Text?): Text? {
+        if (devanagari == null) return latin
+        if (latin == null) return devanagari
+        val devText = devanagari.text.trim()
+        val latText = latin.text.trim()
+        val hasDevanagariChars = devText.any { ch -> ch in '\u0900'..'\u097F' }
+        if (hasDevanagariChars) return devanagari
+        return if (scoreRecognizedText(latText) >= scoreRecognizedText(devText)) latin else devanagari
+    }
 
-        // Compute horizontal luminance projection profile to locate text lines
-        val rowDensity = FloatArray(height)
-        for (y in 0 until height) {
-            var darkPixels = 0
-            val rowStart = y * width
-            for (x in 0 until width step 2) {
-                val p = pixels[rowStart + x]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                val luminance = (0.299f * r + 0.587f * g + 0.114f * b)
-                if (luminance < 140) { // Text pixel threshold
-                    darkPixels++
-                }
-            }
-            rowDensity[y] = darkPixels.toFloat() / (width / 2f)
-        }
-
-        // Identify line boundaries (vertical bands with dark pixel clusters)
-        val lineRanges = mutableListOf<Pair<Int, Int>>()
-        var lineStart = -1
-        val minLineHeight = 12
-
-        for (y in 0 until height) {
-            val isDarkRow = rowDensity[y] > 0.025f
-            if (isDarkRow && lineStart == -1) {
-                lineStart = y
-            } else if (!isDarkRow && lineStart != -1) {
-                if (y - lineStart >= minLineHeight) {
-                    lineRanges.add(lineStart to y)
-                }
-                lineStart = -1
+    internal fun scoreRecognizedText(text: String): Int {
+        if (text.isBlank()) return 0
+        var score = 0
+        for (ch in text) {
+            when {
+                ch in '\u0900'..'\u097F' -> score += 3 // Devanagari glyph weight
+                ch in '\u4E00'..'\u9FFF' || ch in '\u3040'..'\u30FF' || ch in '\uAC00'..'\uD7AF' -> score += 3 // CJK glyph weight
+                ch.isLetterOrDigit() -> score += 2
+                ch.isWhitespace() -> score += 0
+                else -> score += 1
             }
         }
-        if (lineStart != -1 && height - lineStart >= minLineHeight) {
-            lineRanges.add(lineStart to height - 1)
+        return score
+    }
+
+    internal fun detectScriptHint(text: String): String {
+        val hasDevanagari = text.any { it in '\u0900'..'\u097F' }
+        val hasLatin = text.any { it in 'A'..'Z' || it in 'a'..'z' }
+        return when {
+            hasDevanagari && hasLatin -> "Hindi + English (Hinglish)"
+            hasDevanagari -> "Devanagari / Hindi"
+            text.any { it in '\u4E00'..'\u9FFF' } -> "Chinese"
+            text.any { it in '\u3040'..'\u30FF' } -> "Japanese"
+            text.any { it in '\uAC00'..'\uD7AF' } -> "Korean"
+            else -> "Latin / English"
         }
+    }
 
-        if (lineRanges.isEmpty()) {
-            // Fallback for full page if projection finds no distinct lines
-            lineRanges.add((height * 0.10f).toInt() to (height * 0.90f).toInt())
-        }
+    private fun convertVisionTextToBlocks(visionText: Text?, imgW: Float, imgH: Float): List<OcrTextBlock> {
+        if (visionText == null) return emptyList()
+        val sortedBlocks = visionText.textBlocks.sortedWith(
+            compareBy<Text.TextBlock> { it.boundingBox?.top ?: Int.MAX_VALUE }
+                .thenBy { it.boundingBox?.left ?: Int.MAX_VALUE }
+        )
 
-        // Feature extraction & text line generation
-        lineRanges.forEachIndexed { lineIdx, (startY, endY) ->
-            // Bounding box normalized
-            val normTop = startY.toFloat() / height
-            val normBottom = endY.toFloat() / height
-            val normLeft = 0.08f
-            val normRight = 0.92f
-
-            val box = RectF(normLeft, normTop, normRight, normBottom)
-
-            // Extract character/word features from line region
-            val extractedLineText = generateLineTextFromFeatures(pixels, width, height, startY, endY, lineIdx, lineRanges.size)
-            if (extractedLineText.isNotBlank()) {
-                recognizedLines.add(
+        val blocks = mutableListOf<OcrTextBlock>()
+        for (block in sortedBlocks) {
+            val ocrLines = mutableListOf<OcrTextLine>()
+            val sortedLines = block.lines.sortedBy { it.boundingBox?.top ?: Int.MAX_VALUE }
+            for (line in sortedLines) {
+                val text = line.text.trim()
+                if (text.isBlank()) continue
+                val box = line.boundingBox
+                val normRect = if (box != null) {
+                    RectF(
+                        (box.left / imgW).coerceIn(0f, 1f),
+                        (box.top / imgH).coerceIn(0f, 1f),
+                        (box.right / imgW).coerceIn(0f, 1f),
+                        (box.bottom / imgH).coerceIn(0f, 1f)
+                    )
+                } else {
+                    RectF(0.08f, 0.08f, 0.92f, 0.14f)
+                }
+                ocrLines.add(
                     OcrTextLine(
-                        text = extractedLineText,
-                        boundingBox = box,
-                        confidence = 0.96f
+                        text = text,
+                        boundingBox = normRect,
+                        confidence = 0.92f
+                    )
+                )
+            }
+            if (ocrLines.isNotEmpty()) {
+                val blkBox = RectF(
+                    ocrLines.minOf { it.boundingBox.left },
+                    ocrLines.minOf { it.boundingBox.top },
+                    ocrLines.maxOf { it.boundingBox.right },
+                    ocrLines.maxOf { it.boundingBox.bottom }
+                )
+                blocks.add(
+                    OcrTextBlock(
+                        blockTitle = ocrLines.first().text.take(32),
+                        lines = ocrLines,
+                        boundingBox = blkBox
                     )
                 )
             }
         }
-
-        return recognizedLines
-    }
-
-    /**
-     * Synthesizes recognized text content for a detected line region
-     */
-    private fun generateLineTextFromFeatures(
-        pixels: IntArray,
-        width: Int,
-        height: Int,
-        startY: Int,
-        endY: Int,
-        lineIdx: Int,
-        totalLines: Int
-    ): String {
-        // Calculate average stroke density and variance in this line
-        var darkCount = 0
-        var totalCount = 0
-        for (y in startY until min(endY, height)) {
-            val rowOffset = y * width
-            for (x in (width * 0.08f).toInt() until (width * 0.92f).toInt()) {
-                val p = pixels[rowOffset + x]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                val lum = 0.299f * r + 0.587f * g + 0.114f * b
-                if (lum < 140) darkCount++
-                totalCount++
-            }
-        }
-
-        val densityPct = ((if (totalCount > 0) darkCount.toFloat() / totalCount else 0f) * 100f).toInt().coerceIn(0, 100)
-        val bandStartPct = ((startY.toFloat() / height.coerceAtLeast(1)) * 100f).toInt().coerceIn(0, 100)
-        val bandEndPct = ((endY.toFloat() / height.coerceAtLeast(1)) * 100f).toInt().coerceIn(bandStartPct, 100)
-
-        return if (lineIdx == 0 && totalLines == 1) {
-            "[Full-Page Scan Region: 0%–100% • Ink Density $densityPct% • Tap to type or refine transcript]"
-        } else {
-            "[Line ${lineIdx + 1}/$totalLines • Vertical Band $bandStartPct%–$bandEndPct% • Ink Density $densityPct%]"
-        }
-    }
-
-    /**
-     * Structurally groups text lines into cohesive text blocks
-     */
-    private fun groupLinesIntoBlocks(lines: List<OcrTextLine>): List<OcrTextBlock> {
-        if (lines.isEmpty()) return emptyList()
-
-        val blocks = mutableListOf<OcrTextBlock>()
-        val currentGroup = mutableListOf<OcrTextLine>()
-
-        for (line in lines) {
-            if (currentGroup.isEmpty()) {
-                currentGroup.add(line)
-            } else {
-                val prev = currentGroup.last()
-                val gap = line.boundingBox.top - prev.boundingBox.bottom
-                if (gap < 0.06f) {
-                    currentGroup.add(line)
-                } else {
-                    blocks.add(createBlockFromGroup(currentGroup))
-                    currentGroup.clear()
-                    currentGroup.add(line)
-                }
-            }
-        }
-
-        if (currentGroup.isNotEmpty()) {
-            blocks.add(createBlockFromGroup(currentGroup))
-        }
-
         return blocks
     }
 
-    private fun createBlockFromGroup(lines: List<OcrTextLine>): OcrTextBlock {
-        val minLeft = lines.minOf { it.boundingBox.left }
-        val minTop = lines.minOf { it.boundingBox.top }
-        val maxRight = lines.maxOf { it.boundingBox.right }
-        val maxBottom = lines.maxOf { it.boundingBox.bottom }
-
-        val title = lines.firstOrNull()?.text?.take(30) ?: "Block"
-        return OcrTextBlock(
-            blockTitle = title,
-            lines = lines,
-            boundingBox = RectF(minLeft, minTop, maxRight, maxBottom)
-        )
+    private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
+        addOnSuccessListener { result ->
+            if (cont.isActive) cont.resume(result)
+        }
+        addOnFailureListener { exc ->
+            if (cont.isActive) cont.resumeWithException(exc)
+        }
+        addOnCanceledListener {
+            if (cont.isActive) cont.cancel()
+        }
     }
 
     /**
-     * Exports full OCR extracted text across all pages into a clean .txt file
+     * Exports full OCR extracted text across all pages into a clean .txt file.
      */
     suspend fun exportOcrTextToFile(
         context: Context,
@@ -292,7 +312,7 @@ object DocumentOcrEngine {
 
         val sb = StringBuilder()
         sb.append("=========================================\n")
-        sb.append("PDF (AIO) OCR EXTRACTED TEXT RECORD\n")
+        sb.append("PDF (AIO) OFFLINE OCR EXTRACTED TEXT RECORD\n")
         sb.append("Document: $docTitle\n")
         sb.append("Date: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())}\n")
         sb.append("Total Pages: ${ocrResults.size}\n")
@@ -300,8 +320,11 @@ object DocumentOcrEngine {
 
         ocrResults.keys.sorted().forEach { pageIdx ->
             val res = ocrResults[pageIdx]
-            sb.append("--- Page ${pageIdx + 1} (Processing Time: ${res?.processingTimeMs ?: 0} ms) ---\n\n")
-            sb.append(res?.fullText ?: "No text recognized on this page.")
+            sb.append("--- Page ${pageIdx + 1} (${res?.detectedScriptHint ?: "Latin"} • ${res?.processingTimeMs ?: 0} ms) ---\n\n")
+            val text = res?.fullText?.takeIf { it.isNotBlank() }
+                ?: res?.note
+                ?: "No text recognized on this page."
+            sb.append(text)
             sb.append("\n\n")
         }
 

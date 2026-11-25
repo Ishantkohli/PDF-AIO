@@ -217,7 +217,7 @@ fun DownloadProgressDialog(
                         .testTag("cancel_download_button"),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.Red.copy(alpha = 0.8f)),
-                    border = ButtonDefaults.outlinedButtonBorder.copy(
+                    border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(
                         brush = Brush.horizontalGradient(listOf(Color.Red.copy(alpha = 0.4f), Color.Red.copy(alpha = 0.2f)))
                     )
                 ) {
@@ -332,6 +332,8 @@ fun UpdateSettingsDialog(
 ) {
     var ownerText by remember { mutableStateOf(currentOwner) }
     var repoText by remember { mutableStateOf(currentRepo) }
+    val isOwnerValid = UpdateManager.isValidGithubSlug(ownerText)
+    val isRepoValid = UpdateManager.isValidGithubSlug(repoText)
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -361,7 +363,10 @@ fun UpdateSettingsDialog(
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = AdfTextPrimary
                     )
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    ) {
                         Icon(Icons.Default.Close, contentDescription = "Close", tint = AdfTextSecondary)
                     }
                 }
@@ -381,6 +386,7 @@ fun UpdateSettingsDialog(
                     label = { Text("GitHub Owner / Username") },
                     placeholder = { Text("e.g. ishantkohli") },
                     singleLine = true,
+                    isError = ownerText.isNotEmpty() && !isOwnerValid,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = AdfElectricCyan,
                         unfocusedBorderColor = AdfBorderSubtle,
@@ -400,6 +406,10 @@ fun UpdateSettingsDialog(
                     label = { Text("Repository Name") },
                     placeholder = { Text("e.g. PDF-AIO") },
                     singleLine = true,
+                    isError = repoText.isNotEmpty() && !isRepoValid,
+                    supportingText = if (!isOwnerValid || !isRepoValid) {
+                        { Text("Use only letters, numbers, '.', '_' or '-'.", color = Color(0xFFFCA5A5), fontSize = 11.sp) }
+                    } else null,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = AdfElectricCyan,
                         unfocusedBorderColor = AdfBorderSubtle,
@@ -431,6 +441,7 @@ fun UpdateSettingsDialog(
                         onClick = {
                             onSave(ownerText.trim(), repoText.trim())
                         },
+                        enabled = isOwnerValid && isRepoValid,
                         modifier = Modifier
                             .weight(1.4f)
                             .testTag("save_and_check_update_button"),

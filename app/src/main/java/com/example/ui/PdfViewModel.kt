@@ -13,15 +13,22 @@ import com.example.data.local.DocumentEntity
 import com.example.data.local.PdfDatabase
 import com.example.data.local.SignatureEntity
 import com.example.data.local.StorageRenameCoordinator
+import com.example.data.local.VaultDocumentEntity
 import com.example.data.pdf.DocumentConverterEngine
+import com.example.data.pdf.PdfAcroFormEngine
+import com.example.data.pdf.PdfBoxVectorEngine
 import com.example.data.pdf.PdfCompressorEngine
 import com.example.data.pdf.PdfExportEngine
+import com.example.data.pdf.PdfPageNumberingEngine
 import com.example.data.pdf.PdfRedactionEngine
 import com.example.data.pdf.PdfRendererManager
 import com.example.data.pdf.PdfSecurityEngine
 import com.example.data.pdf.PdfTextLayoutEngine
 import com.example.data.pdf.SampleDocumentGenerator
 import com.example.data.pdf.ShareCoordinator
+import com.example.data.vault.VaultCryptoEngine
+import com.example.data.vault.VaultPreferences
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,7 +36,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -48,7 +58,8 @@ enum class AppScreen {
     PDF_DIFF,
     FEEDBACK,
     TXT_VIEWER,
-    LEGAL_CENTER
+    LEGAL_CENTER,
+    PRIVATE_VAULT
 }
 
 enum class AnnotationTool {
@@ -58,6 +69,9 @@ enum class AnnotationTool {
     HIGHLIGHT,
     UNDERLINE,
     STRIKETHROUGH,
+    RECTANGLE,
+    CIRCLE,
+    ARROW,
     STICKY_NOTE,
     STAMP,
     SIGNATURE,
@@ -69,6 +83,26 @@ enum class AnnotationTool {
     ERASER
 }
 
+enum class ConversionQualityMode(
+    val label: String,
+    val badgeText: String,
+    val speedSummary: String,
+    val detailSummary: String
+) {
+    FAST(
+        label = "Fast",
+        badgeText = "FAST MODE",
+        speedSummary = "~2.5x Faster",
+        detailSummary = "Balanced 72 DPI / compact stream"
+    ),
+    HIGH_QUALITY(
+        label = "High-Quality",
+        badgeText = "HIGH-QUALITY",
+        speedSummary = "Max Fidelity",
+        detailSummary = "Lossless / 216 DPI crisp output"
+    )
+}
+
 class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
     private val db = PdfDatabase.getInstance(application)
@@ -77,10 +111,23 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     val documents: StateFlow<List<DocumentEntity>> = dao.getAllDocuments()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val vaultDocuments: StateFlow<List<VaultDocumentEntity>> = dao.getAllVaultDocuments()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val signatures: StateFlow<List<SignatureEntity>> = dao.getAllSignatures()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Startup initialization block intentionally placed below all StateFlow/field initializers.
+    private val _isVaultUnlocked = MutableStateFlow(false)
+    val isVaultUnlocked: StateFlow<Boolean> = _isVaultUnlocked.asStateFlow()
+
+    val vaultAutoLockSeconds: StateFlow<Int> = VaultPreferences.autoLockSeconds
+
+    private val _activeVaultEphemeralFile = MutableStateFlow<File?>(null)
+    private var vaultBackgroundTimestampMs: Long = 0L
+
+    init {
+        VaultPreferences.initialize(application)
+    }
 
     private fun removeSampleFiles() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -98,6 +145,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     fun navigateTo(screen: AppScreen) {
         if (screen != AppScreen.READER) {
             ttsManager.stop()
+            wipeActiveVaultPreviewIfNeeded()
         }
         _currentScreen.value = screen
     }
@@ -116,6 +164,22 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSelectedToolTab(tabIndex: Int) {
         _selectedToolTab.value = tabIndex
+    }
+
+    // Conversion Hub Quality Mode per Engine ID (Fast vs High-Quality)
+    private val _conversionQualityModes = MutableStateFlow<Map<Int, ConversionQualityMode>>(
+        (0..9).associateWith { ConversionQualityMode.HIGH_QUALITY }
+    )
+    val conversionQualityModes: StateFlow<Map<Int, ConversionQualityMode>> = _conversionQualityModes.asStateFlow()
+
+    fun setConversionQualityMode(engineId: Int, mode: ConversionQualityMode) {
+        _conversionQualityModes.value = _conversionQualityModes.value.toMutableMap().apply {
+            put(engineId, mode)
+        }
+    }
+
+    fun getConversionQualityMode(engineId: Int): ConversionQualityMode {
+        return _conversionQualityModes.value[engineId] ?: ConversionQualityMode.HIGH_QUALITY
     }
 
     // Pure Viewer Mode (Zero annotation/edit toolbars clutter)
@@ -197,6 +261,19 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openSharedPlainText(sharedText: String, title: String = "Shared Text.txt") {
+        val normalized = sharedText.replace("\r\n", "\n").replace('\r', '\n')
+        val state = TxtDocumentState(
+            title = title.ifBlank { "Shared Text.txt" },
+            uri = Uri.EMPTY,
+            lines = normalized.split('\n'),
+            fileSizeBytes = normalized.toByteArray(Charsets.UTF_8).size.toLong(),
+            fullText = normalized
+        )
+        _currentTxtDocument.value = state
+        _currentScreen.value = AppScreen.TXT_VIEWER
+    }
+
     fun closeTxtDocument() {
         _currentTxtDocument.value = null
         _currentScreen.value = AppScreen.HOME
@@ -206,7 +283,47 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         txtState: TxtDocumentState,
         onDone: (DocumentEntity?) -> Unit = {}
     ) {
-        convertTxtUriToPdf(txtState.uri, txtState.title, onDone)
+        if (txtState.uri == Uri.EMPTY) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val context = getApplication<Application>()
+                val docsDir = File(context.filesDir, "txt_converted_pdfs").apply { if (!exists()) mkdirs() }
+                val rawBase = txtState.title.ifBlank { "Shared_Text" }.replace(".txt", "", ignoreCase = true)
+                val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(rawBase, fallback = "Shared_Text")
+                val outFile = File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
+
+                val success = DocumentConverterEngine.convertTextToPdf(
+                    rawText = txtState.fullText,
+                    outputFile = outFile,
+                    docTitle = cleanTitle
+                )
+
+                if (success && outFile.exists() && outFile.length() > 0L) {
+                    val pages = runCatching { countPdfPagesSafely(outFile) }.getOrDefault(1)
+                    val newDoc = DocumentEntity(
+                        uriString = Uri.fromFile(outFile).toString(),
+                        title = cleanTitle,
+                        filePath = outFile.absolutePath,
+                        pageCount = pages,
+                        fileSizeBytes = outFile.length()
+                    )
+                    val id = dao.insertDocument(newDoc)
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value = "Converted TXT to $pages-page PDF!"
+                        val inserted = newDoc.copy(id = id)
+                        openDocument(inserted)
+                        onDone(inserted)
+                    }
+                } else {
+                    runCatching { if (outFile.exists()) outFile.delete() }
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value = "Failed to convert text to PDF"
+                        onDone(null)
+                    }
+                }
+            }
+        } else {
+            convertTxtUriToPdf(txtState.uri, txtState.title, onDone)
+        }
     }
 
     // Device Document Files (PDFs, Word .docx, .doc)
@@ -237,7 +354,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             _isScanningDeviceFiles.value = true
             try {
                 val scanned = com.example.data.local.DeviceDocumentScanner.scanDocumentTree(getApplication(), treeUri)
-                val combined = (_deviceFiles.value + scanned).distinctBy { "${it.title}_${it.sizeBytes}" }
+                val combined = (_deviceFiles.value + scanned).distinctBy {
+                    com.example.data.local.DeviceDocumentScanner.dedupKey(it.path, it.uri)
+                }
                 _deviceFiles.value = combined
                 _statusMessage.value = "Scanned ${scanned.size} documents from chosen folder!"
             } catch (e: Exception) {
@@ -298,6 +417,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         data class ClearedPage(val removed: List<AnnotationEntity>) : AnnotationAction()
     }
 
+    private val annotationMutex = Mutex()
     private val undoStack = ArrayDeque<AnnotationAction>()
     private val redoStack = ArrayDeque<AnnotationAction>()
     private val _canUndo = MutableStateFlow(false)
@@ -391,6 +511,174 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setWatermarkOptions(options: DocumentConverterEngine.WatermarkOptions?) {
         _activeWatermark.value = options
+    }
+
+    // Native PDF AcroForm State (Feature 4)
+    private val _acroFormState = MutableStateFlow(PdfAcroFormEngine.AcroFormDocumentState())
+    val acroFormState: StateFlow<PdfAcroFormEngine.AcroFormDocumentState> = _acroFormState.asStateFlow()
+
+    private val _acroFormDraftValues = MutableStateFlow<Map<String, String>>(emptyMap())
+    val acroFormDraftValues: StateFlow<Map<String, String>> = _acroFormDraftValues.asStateFlow()
+
+    fun loadAcroFormFields(file: File) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val state = PdfAcroFormEngine.inspectAcroForm(getApplication(), file)
+            withContext(Dispatchers.Main) {
+                if (_currentDocument.value?.filePath == file.absolutePath) {
+                    _acroFormState.value = state
+                    _acroFormDraftValues.value = state.fields.associate { it.qualifiedName to it.currentValue }
+                }
+            }
+        }
+    }
+
+    fun updateAcroFormDraftValue(qualifiedName: String, value: String) {
+        _acroFormDraftValues.update { current ->
+            current.toMutableMap().apply { put(qualifiedName, value) }
+        }
+    }
+
+    fun resetAcroForm(doc: DocumentEntity, onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val sourceFile = File(doc.filePath)
+            val tempOut = File(context.cacheDir, "acro_reset_${doc.id}_${System.currentTimeMillis()}.pdf")
+            val ok = PdfAcroFormEngine.resetAcroFormValues(context, sourceFile, tempOut)
+            if (ok) {
+                withContext(Dispatchers.Main) {
+                    // Reload defaults cleanly into draft map
+                }
+                rendererManager?.close()
+                rendererManager = null
+                val committed = PdfBoxVectorEngine.commitTempFileAtomically(tempOut, sourceFile)
+                if (committed) {
+                    val freshState = PdfAcroFormEngine.inspectAcroForm(context, sourceFile)
+                    val newManager = runCatching { PdfRendererManager(sourceFile) }.getOrNull()
+                    val updatedDoc = doc.copy(fileSizeBytes = sourceFile.length())
+                    dao.updateDocument(updatedDoc)
+                    withContext(Dispatchers.Main) {
+                        rendererManager = newManager
+                        _currentDocument.value = updatedDoc
+                        _pageBitmaps.value = emptyMap()
+                        _acroFormState.value = freshState
+                        _acroFormDraftValues.value = freshState.fields.associate { it.qualifiedName to it.currentValue }
+                        renderPage(_currentPage.value)
+                        _statusMessage.value = "Form fields reset to default values"
+                        onDone(true)
+                    }
+                } else {
+                    runCatching { tempOut.delete() }
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value = "Failed to commit reset form PDF"
+                        onDone(false)
+                    }
+                }
+            } else {
+                runCatching { tempOut.delete() }
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = "Could not reset form fields"
+                    onDone(false)
+                }
+            }
+        }
+    }
+
+    fun saveAcroForm(
+        doc: DocumentEntity,
+        flatten: Boolean = false,
+        overwriteOriginal: Boolean = !flatten,
+        onDone: (DocumentEntity?) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val sourceFile = File(doc.filePath)
+            val draftValues = _acroFormDraftValues.value
+
+            val targetOut = if (overwriteOriginal && !flatten) {
+                File(context.cacheDir, "acro_save_${doc.id}_${System.currentTimeMillis()}.pdf")
+            } else {
+                val outDir = File(context.filesDir, "filled_pdfs").apply { if (!exists()) mkdirs() }
+                val base = StorageRenameCoordinator.sanitizeForStorageFileName(doc.title, fallback = "Form")
+                val suffix = if (flatten) "flattened_form" else "filled"
+                var candidate = File(outDir, "${base}_${suffix}.pdf")
+                var idx = 1
+                while (candidate.exists()) {
+                    candidate = File(outDir, "${base}_${suffix}_$idx.pdf")
+                    idx++
+                }
+                candidate
+            }
+
+            val ok = PdfAcroFormEngine.saveAcroFormValues(
+                context = context,
+                sourceFile = sourceFile,
+                outputFile = targetOut,
+                fieldValues = draftValues,
+                flatten = flatten
+            )
+
+            if (!ok || !targetOut.exists() || targetOut.length() == 0L) {
+                runCatching { targetOut.delete() }
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = if (flatten) "Failed to flatten form PDF" else "Failed to save form values"
+                    onDone(null)
+                }
+                return@launch
+            }
+
+            if (overwriteOriginal && !flatten) {
+                rendererManager?.close()
+                rendererManager = null
+                val committed = PdfBoxVectorEngine.commitTempFileAtomically(targetOut, sourceFile)
+                if (committed) {
+                    val newManager = runCatching { PdfRendererManager(sourceFile) }.getOrNull()
+                    val freshState = PdfAcroFormEngine.inspectAcroForm(context, sourceFile)
+                    val updatedDoc = doc.copy(
+                        fileSizeBytes = sourceFile.length(),
+                        lastOpenedTimestamp = System.currentTimeMillis()
+                    )
+                    dao.updateDocument(updatedDoc)
+                    withContext(Dispatchers.Main) {
+                        rendererManager = newManager
+                        _currentDocument.value = updatedDoc
+                        _pageBitmaps.value = emptyMap()
+                        _acroFormState.value = freshState
+                        _acroFormDraftValues.value = freshState.fields.associate { it.qualifiedName to it.currentValue }
+                        renderPage(_currentPage.value)
+                        _statusMessage.value = "Interactive form saved (fields remain editable)"
+                        onDone(updatedDoc)
+                    }
+                } else {
+                    runCatching { targetOut.delete() }
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value = "Failed to overwrite original PDF"
+                        onDone(null)
+                    }
+                }
+            } else {
+                val pages = countPdfPagesSafely(targetOut)
+                val newDoc = DocumentEntity(
+                    uriString = Uri.fromFile(targetOut).toString(),
+                    title = targetOut.nameWithoutExtension,
+                    filePath = targetOut.absolutePath,
+                    pageCount = pages,
+                    fileSizeBytes = targetOut.length(),
+                    lastOpenedTimestamp = System.currentTimeMillis(),
+                    folderCategory = doc.folderCategory
+                )
+                val newId = dao.insertDocument(newDoc)
+                val saved = newDoc.copy(id = newId)
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = if (flatten) {
+                        "Flattened form PDF saved: ${saved.title}.pdf"
+                    } else {
+                        "Editable form copy saved: ${saved.title}.pdf"
+                    }
+                    openDocument(saved)
+                    onDone(saved)
+                }
+            }
+        }
     }
 
     // In-Document Search State
@@ -492,11 +780,16 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun countPdfPagesSafely(file: File): Int {
-        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-            android.graphics.pdf.PdfRenderer(pfd).use { renderer ->
-                renderer.pageCount
+        try {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                android.graphics.pdf.PdfRenderer(pfd).use { renderer ->
+                    return renderer.pageCount
+                }
             }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
         }
+        return PdfBoxVectorEngine.getPageCount(getApplication(), file).coerceAtLeast(1)
     }
 
     private fun extractPdfPageText(file: File, pageIndex: Int): String {
@@ -531,8 +824,10 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openDocument(doc: DocumentEntity) {
         viewModelScope.launch {
-            rendererManager?.close()
-            rendererManager = null
+            withContext(Dispatchers.IO) {
+                rendererManager?.close()
+                rendererManager = null
+            }
 
             val file = File(doc.filePath)
             if (!file.exists()) {
@@ -541,7 +836,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             try {
-                val manager = PdfRendererManager(file)
+                val manager = withContext(Dispatchers.IO) { PdfRendererManager(file) }
                 rendererManager = manager
                 _currentDocument.value = doc
                 _totalPages.value = manager.pageCount
@@ -551,21 +846,29 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 _currentScreen.value = AppScreen.READER
                 _pageBitmaps.value = emptyMap()
                 _currentPageTextLayout.value = null
+                _acroFormState.value = PdfAcroFormEngine.AcroFormDocumentState()
+                _acroFormDraftValues.value = emptyMap()
                 pageLayoutCache.clear()
                 cachedLayoutFileKey = "${file.absolutePath}_${file.lastModified()}"
-                undoStack.clear()
-                redoStack.clear()
-                syncUndoRedoFlags()
+                annotationMutex.withLock {
+                    undoStack.clear()
+                    redoStack.clear()
+                    syncUndoRedoFlags()
+                }
 
                 loadAnnotationsForDoc(doc.id)
                 observeBookmarksForDoc(doc.id)
-                dao.updateProgress(doc.id, _currentPage.value)
+                loadAcroFormFields(file)
+                withContext(Dispatchers.IO) {
+                    dao.updateProgress(doc.id, _currentPage.value)
+                }
 
                 renderPage(_currentPage.value)
                 if (_currentPage.value + 1 < manager.pageCount) renderPage(_currentPage.value + 1)
                 loadPageTextLayout(_currentPage.value)
-            } catch (e: Exception) {
-                _statusMessage.value = "Failed to open PDF: ${e.localizedMessage}"
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                _statusMessage.value = "Failed to open PDF: ${t.localizedMessage ?: "Unsupported or invalid PDF"}"
             }
         }
     }
@@ -594,7 +897,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importPdfFromUri(uri: Uri) {
+    fun importPdfFromUri(uri: Uri, explicitMimeType: String? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             try {
@@ -613,32 +916,26 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     } catch (_: Exception) {}
                 }
 
-                var title = "Imported Document"
-                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (cursor.moveToFirst() && nameIdx != -1) {
-                        title = cursor.getString(nameIdx) ?: title
+                // Validate MIME + actual stream signature (scans 1024 bytes for %PDF- or validates UTF text)
+                val inspection = com.example.data.local.DocumentSignatureValidator.inspectUri(
+                    context = context,
+                    uri = uri,
+                    explicitMimeType = explicitMimeType
+                )
+                val title = when (inspection) {
+                    is com.example.data.local.DocumentSignatureValidator.ValidationResult.ValidTxt -> {
+                        openTxtDocument(uri, inspection.displayName)
+                        return@launch
                     }
-                }
-                if (title == "Imported Document" && uri.scheme == "file") {
-                    uri.path?.let { p -> title = File(p).name }
-                }
-
-                val lowerTitle = title.lowercase()
-                val mimeType = context.contentResolver.getType(uri)?.lowercase() ?: ""
-                if (lowerTitle.endsWith(".txt") || mimeType == "text/plain") {
-                    openTxtDocument(uri, title)
-                    return@launch
-                } else if (
-                    lowerTitle.endsWith(".docx") || lowerTitle.endsWith(".doc") ||
-                    lowerTitle.endsWith(".pptx") || lowerTitle.endsWith(".ppt") ||
-                    lowerTitle.endsWith(".xlsx") || lowerTitle.endsWith(".xls") ||
-                    lowerTitle.endsWith(".rtf")
-                ) {
-                    withContext(Dispatchers.Main) {
-                        _statusMessage.value = "Only PDF & TXT viewers are enabled. Use Converter tab to convert Word files to PDF."
+                    is com.example.data.local.DocumentSignatureValidator.ValidationResult.Rejected -> {
+                        withContext(Dispatchers.Main) {
+                            _statusMessage.value = inspection.reason
+                        }
+                        return@launch
                     }
-                    return@launch
+                    is com.example.data.local.DocumentSignatureValidator.ValidationResult.ValidPdf -> {
+                        inspection.displayName
+                    }
                 }
 
                 val docsDir = File(context.filesDir, "imported_pdfs").apply { if (!exists()) mkdirs() }
@@ -652,33 +949,48 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(destFile).use { output ->
-                        input.copyTo(output)
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(destFile).use { output ->
+                            input.copyTo(output)
+                        }
                     }
-                }
 
-                if (destFile.exists() && destFile.length() > 0) {
-                    val pages = countPdfPagesSafely(destFile)
-                    val externalSourceUri = if (uri.scheme == "content") uri.toString() else ""
-                    val newDoc = DocumentEntity(
-                        uriString = Uri.fromFile(destFile).toString(),
-                        title = baseTitle,
-                        filePath = destFile.absolutePath,
-                        pageCount = pages,
-                        fileSizeBytes = destFile.length(),
-                        sourceUri = externalSourceUri
-                    )
-                    val id = dao.insertDocument(newDoc)
-                    withContext(Dispatchers.Main) {
-                        openDocument(newDoc.copy(id = id))
+                    if (destFile.exists() && destFile.length() > 0) {
+                        val pages = countPdfPagesSafely(destFile)
+                        if (pages <= 0) {
+                            runCatching { destFile.delete() }
+                            withContext(Dispatchers.Main) {
+                                _statusMessage.value = "PDF contains no readable pages."
+                            }
+                            return@launch
+                        }
+                        val externalSourceUri = if (uri.scheme == "content") uri.toString() else ""
+                        val newDoc = DocumentEntity(
+                            uriString = Uri.fromFile(destFile).toString(),
+                            title = baseTitle,
+                            filePath = destFile.absolutePath,
+                            pageCount = pages,
+                            fileSizeBytes = destFile.length(),
+                            sourceUri = externalSourceUri
+                        )
+                        val id = dao.insertDocument(newDoc)
+                        withContext(Dispatchers.Main) {
+                            openDocument(newDoc.copy(id = id))
+                        }
+                    } else {
+                        runCatching { if (destFile.exists()) destFile.delete() }
+                        withContext(Dispatchers.Main) {
+                            _statusMessage.value = "Selected file is empty."
+                        }
                     }
-                } else {
-                    withContext(Dispatchers.Main) {
-                        _statusMessage.value = "Selected file is empty."
-                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    runCatching { if (destFile.exists()) destFile.delete() }
+                    throw t
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Could not open PDF: file may be password protected or corrupted."
                 }
@@ -815,6 +1127,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteDocument(doc: DocumentEntity) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (_currentDocument.value?.id == doc.id) {
+                clearActiveDocumentSession()
+            }
             dao.clearAllAnnotationsForDoc(doc.id)
             dao.deleteDocument(doc)
             try {
@@ -823,6 +1138,29 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     f.delete()
                 }
             } catch (_: Exception) {}
+        }
+    }
+
+    private suspend fun clearActiveDocumentSession() {
+        rendererManager?.close()
+        rendererManager = null
+        annotationMutex.withLock {
+            undoStack.clear()
+            redoStack.clear()
+            syncUndoRedoFlags()
+        }
+        bookmarksJob?.cancel()
+        withContext(Dispatchers.Main) {
+            _currentDocument.value = null
+            _pageBitmaps.value = emptyMap()
+            _currentAnnotations.value = emptyList()
+            _currentBookmarks.value = emptyList()
+            _currentPageTextLayout.value = null
+            _acroFormState.value = PdfAcroFormEngine.AcroFormDocumentState()
+            _acroFormDraftValues.value = emptyMap()
+            if (_currentScreen.value == AppScreen.READER || _currentScreen.value == AppScreen.PAGE_MANAGER) {
+                _currentScreen.value = AppScreen.HOME
+            }
         }
     }
 
@@ -913,7 +1251,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadAnnotationsForDoc(docId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             val list = dao.getAllAnnotationsForDoc(docId)
-            _currentAnnotations.value = list
+            annotationMutex.withLock {
+                _currentAnnotations.value = list
+            }
         }
     }
 
@@ -960,118 +1300,135 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             extraData = extraData
         )
         viewModelScope.launch(Dispatchers.IO) {
-            val id = dao.insertAnnotation(annotation)
-            val saved = annotation.copy(id = id)
-            _currentAnnotations.value = _currentAnnotations.value + saved
-            undoStack.addLast(AnnotationAction.Added(saved))
-            redoStack.clear()
-            syncUndoRedoFlags()
+            annotationMutex.withLock {
+                val id = dao.insertAnnotation(annotation)
+                val saved = annotation.copy(id = id)
+                _currentAnnotations.update { it + saved }
+                undoStack.addLast(AnnotationAction.Added(saved))
+                redoStack.clear()
+                syncUndoRedoFlags()
+            }
         }
     }
 
     fun deleteAnnotation(annotationId: Long) {
-        val existing = _currentAnnotations.value.firstOrNull { it.id == annotationId }
         viewModelScope.launch(Dispatchers.IO) {
-            dao.deleteAnnotationById(annotationId)
-            _currentAnnotations.value = _currentAnnotations.value.filter { it.id != annotationId }
-            if (existing != null) {
-                undoStack.addLast(AnnotationAction.Deleted(existing))
-                redoStack.clear()
-                syncUndoRedoFlags()
+            annotationMutex.withLock {
+                val existing = _currentAnnotations.value.firstOrNull { it.id == annotationId }
+                dao.deleteAnnotationById(annotationId)
+                _currentAnnotations.update { list -> list.filter { it.id != annotationId } }
+                if (existing != null) {
+                    undoStack.addLast(AnnotationAction.Deleted(existing))
+                    redoStack.clear()
+                    syncUndoRedoFlags()
+                }
             }
         }
     }
 
     fun clearPageAnnotations(pageIndex: Int) {
         val doc = _currentDocument.value ?: return
-        val removed = _currentAnnotations.value.filter { it.pageIndex == pageIndex }
         viewModelScope.launch(Dispatchers.IO) {
-            dao.clearPageAnnotations(doc.id, pageIndex)
-            _currentAnnotations.value = _currentAnnotations.value.filter { it.pageIndex != pageIndex }
-            if (removed.isNotEmpty()) {
-                undoStack.addLast(AnnotationAction.ClearedPage(removed))
-                redoStack.clear()
-                syncUndoRedoFlags()
+            annotationMutex.withLock {
+                val removed = _currentAnnotations.value.filter { it.pageIndex == pageIndex }
+                dao.clearPageAnnotations(doc.id, pageIndex)
+                _currentAnnotations.update { list -> list.filter { it.pageIndex != pageIndex } }
+                if (removed.isNotEmpty()) {
+                    undoStack.addLast(AnnotationAction.ClearedPage(removed))
+                    redoStack.clear()
+                    syncUndoRedoFlags()
+                }
             }
         }
     }
 
     fun updateAnnotation(annotation: AnnotationEntity) {
-        val previous = _currentAnnotations.value.firstOrNull { it.id == annotation.id }
         viewModelScope.launch(Dispatchers.IO) {
-            dao.updateAnnotation(annotation)
-            _currentAnnotations.value = _currentAnnotations.value.map { if (it.id == annotation.id) annotation else it }
-            if (previous != null && previous != annotation) {
-                undoStack.addLast(AnnotationAction.Updated(previous, annotation))
-                redoStack.clear()
-                syncUndoRedoFlags()
+            annotationMutex.withLock {
+                val previous = _currentAnnotations.value.firstOrNull { it.id == annotation.id }
+                dao.updateAnnotation(annotation)
+                _currentAnnotations.update { list -> list.map { if (it.id == annotation.id) annotation else it } }
+                if (previous != null && previous != annotation) {
+                    undoStack.addLast(AnnotationAction.Updated(previous, annotation))
+                    redoStack.clear()
+                    syncUndoRedoFlags()
+                }
             }
         }
     }
 
     fun undoLastAnnotation() {
-        val action = undoStack.removeLastOrNull() ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            when (action) {
-                is AnnotationAction.Added -> {
-                    dao.deleteAnnotationById(action.annotation.id)
-                    _currentAnnotations.value = _currentAnnotations.value.filter { it.id != action.annotation.id }
+            annotationMutex.withLock {
+                val action = undoStack.removeLastOrNull() ?: run {
+                    syncUndoRedoFlags()
+                    return@withLock
                 }
-                is AnnotationAction.Deleted -> {
-                    val newId = dao.insertAnnotation(action.annotation.copy(id = 0))
-                    val restored = action.annotation.copy(id = newId)
-                    _currentAnnotations.value = _currentAnnotations.value + restored
-                }
-                is AnnotationAction.Updated -> {
-                    dao.updateAnnotation(action.previous)
-                    _currentAnnotations.value = _currentAnnotations.value.map {
-                        if (it.id == action.previous.id) action.previous else it
+                when (action) {
+                    is AnnotationAction.Added -> {
+                        dao.deleteAnnotationById(action.annotation.id)
+                        _currentAnnotations.update { list -> list.filter { it.id != action.annotation.id } }
+                    }
+                    is AnnotationAction.Deleted -> {
+                        val newId = dao.insertAnnotation(action.annotation.copy(id = 0))
+                        val restored = action.annotation.copy(id = newId)
+                        _currentAnnotations.update { it + restored }
+                    }
+                    is AnnotationAction.Updated -> {
+                        dao.updateAnnotation(action.previous)
+                        _currentAnnotations.update { list ->
+                            list.map { if (it.id == action.previous.id) action.previous else it }
+                        }
+                    }
+                    is AnnotationAction.ClearedPage -> {
+                        val restoredList = action.removed.map { item ->
+                            val newId = dao.insertAnnotation(item.copy(id = 0))
+                            item.copy(id = newId)
+                        }
+                        _currentAnnotations.update { it + restoredList }
                     }
                 }
-                is AnnotationAction.ClearedPage -> {
-                    val restoredList = action.removed.map { item ->
-                        val newId = dao.insertAnnotation(item.copy(id = 0))
-                        item.copy(id = newId)
-                    }
-                    _currentAnnotations.value = _currentAnnotations.value + restoredList
-                }
+                redoStack.addLast(action)
+                syncUndoRedoFlags()
             }
-            redoStack.addLast(action)
-            syncUndoRedoFlags()
         }
     }
 
     fun redoLastAnnotation() {
-        val action = redoStack.removeLastOrNull() ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            when (action) {
-                is AnnotationAction.Added -> {
-                    val newId = dao.insertAnnotation(action.annotation.copy(id = 0))
-                    val restored = action.annotation.copy(id = newId)
-                    _currentAnnotations.value = _currentAnnotations.value + restored
-                    undoStack.addLast(AnnotationAction.Added(restored))
+            annotationMutex.withLock {
+                val action = redoStack.removeLastOrNull() ?: run {
                     syncUndoRedoFlags()
-                    return@launch
+                    return@withLock
                 }
-                is AnnotationAction.Deleted -> {
-                    dao.deleteAnnotationById(action.annotation.id)
-                    _currentAnnotations.value = _currentAnnotations.value.filter { it.id != action.annotation.id }
-                }
-                is AnnotationAction.Updated -> {
-                    dao.updateAnnotation(action.updated)
-                    _currentAnnotations.value = _currentAnnotations.value.map {
-                        if (it.id == action.updated.id) action.updated else it
+                var actionForUndo: AnnotationAction = action
+                when (action) {
+                    is AnnotationAction.Added -> {
+                        val newId = dao.insertAnnotation(action.annotation.copy(id = 0))
+                        val restored = action.annotation.copy(id = newId)
+                        _currentAnnotations.update { it + restored }
+                        actionForUndo = AnnotationAction.Added(restored)
+                    }
+                    is AnnotationAction.Deleted -> {
+                        dao.deleteAnnotationById(action.annotation.id)
+                        _currentAnnotations.update { list -> list.filter { it.id != action.annotation.id } }
+                    }
+                    is AnnotationAction.Updated -> {
+                        dao.updateAnnotation(action.updated)
+                        _currentAnnotations.update { list ->
+                            list.map { if (it.id == action.updated.id) action.updated else it }
+                        }
+                    }
+                    is AnnotationAction.ClearedPage -> {
+                        action.removed.firstOrNull()?.let { sample ->
+                            dao.clearPageAnnotations(sample.documentId, sample.pageIndex)
+                            _currentAnnotations.update { list -> list.filter { it.pageIndex != sample.pageIndex } }
+                        }
                     }
                 }
-                is AnnotationAction.ClearedPage -> {
-                    action.removed.firstOrNull()?.let { sample ->
-                        dao.clearPageAnnotations(sample.documentId, sample.pageIndex)
-                        _currentAnnotations.value = _currentAnnotations.value.filter { it.pageIndex != sample.pageIndex }
-                    }
-                }
+                undoStack.addLast(actionForUndo)
+                syncUndoRedoFlags()
             }
-            undoStack.addLast(action)
-            syncUndoRedoFlags()
         }
     }
 
@@ -1142,6 +1499,125 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveDocumentWithAnnotations(
+        doc: DocumentEntity,
+        overwriteOriginal: Boolean = false,
+        flattenAnnotations: Boolean = false,
+        onDone: (DocumentEntity?) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val sourceFile = File(doc.filePath)
+            val allAnnotations = dao.getAllAnnotationsForDoc(doc.id)
+            val wm = _activeWatermark.value
+
+            val targetOut = if (overwriteOriginal) {
+                File(context.cacheDir, "save_ann_${doc.id}_${System.currentTimeMillis()}.pdf")
+            } else {
+                val outDir = File(context.filesDir, "annotated_pdfs").apply { if (!exists()) mkdirs() }
+                val base = StorageRenameCoordinator.sanitizeForStorageFileName(doc.title, fallback = "Annotated")
+                val suffix = if (flattenAnnotations) "flattened" else "annotated"
+                var candidate = File(outDir, "${base}_${suffix}.pdf")
+                var idx = 1
+                while (candidate.exists()) {
+                    candidate = File(outDir, "${base}_${suffix}_$idx.pdf")
+                    idx++
+                }
+                candidate
+            }
+
+            val annOk = if (allAnnotations.isNotEmpty()) {
+                PdfExportEngine.exportAnnotatedPdf(
+                    context = context,
+                    sourceFile = sourceFile,
+                    annotations = allAnnotations,
+                    outputFile = targetOut,
+                    flattenToBitmap = flattenAnnotations
+                )
+            } else {
+                runCatching { sourceFile.copyTo(targetOut, overwrite = true) }.isSuccess
+            }
+
+            val finalOk = if (annOk && wm != null && (wm.text.isNotBlank() || !wm.imagePath.isNullOrBlank())) {
+                val wmTemp = File(context.cacheDir, "save_ann_wm_${System.currentTimeMillis()}.pdf")
+                val wmOk = DocumentConverterEngine.stampWatermarkOnPdf(targetOut, wmTemp, wm, context = context)
+                if (wmOk && wmTemp.exists() && wmTemp.length() > 0L) {
+                    val replaced = PdfBoxVectorEngine.commitTempFileAtomically(wmTemp, targetOut)
+                    if (!replaced) runCatching { wmTemp.delete() }
+                    replaced
+                } else {
+                    runCatching { wmTemp.delete() }
+                    false
+                }
+            } else {
+                annOk
+            }
+
+            if (!finalOk || !targetOut.exists() || targetOut.length() == 0L) {
+                runCatching { targetOut.delete() }
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = "Failed to save annotated PDF"
+                    onDone(null)
+                }
+                return@launch
+            }
+
+            if (overwriteOriginal) {
+                rendererManager?.close()
+                rendererManager = null
+                val committed = PdfBoxVectorEngine.commitTempFileAtomically(targetOut, sourceFile)
+                if (committed) {
+                    dao.clearAllAnnotationsForDoc(doc.id)
+                    val pages = countPdfPagesSafely(sourceFile)
+                    val updatedDoc = doc.copy(
+                        pageCount = pages,
+                        fileSizeBytes = sourceFile.length(),
+                        lastOpenedTimestamp = System.currentTimeMillis()
+                    )
+                    dao.updateDocument(updatedDoc)
+                    cachedExtractedPath = null
+                    cachedLayoutFileKey = ""
+                    pageLayoutCache.clear()
+                    withContext(Dispatchers.Main) {
+                        _currentAnnotations.value = emptyList()
+                        _activeWatermark.value = null
+                        _statusMessage.value = if (flattenAnnotations) {
+                            "Flattened annotations directly into PDF"
+                        } else {
+                            "Vector annotations saved directly into PDF"
+                        }
+                        openDocument(updatedDoc)
+                        onDone(updatedDoc)
+                    }
+                } else {
+                    runCatching { targetOut.delete() }
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value = "Failed to overwrite original PDF"
+                        onDone(null)
+                    }
+                }
+            } else {
+                val pages = countPdfPagesSafely(targetOut)
+                val newDoc = DocumentEntity(
+                    uriString = Uri.fromFile(targetOut).toString(),
+                    title = targetOut.nameWithoutExtension,
+                    filePath = targetOut.absolutePath,
+                    pageCount = pages,
+                    fileSizeBytes = targetOut.length(),
+                    lastOpenedTimestamp = System.currentTimeMillis(),
+                    folderCategory = doc.folderCategory
+                )
+                val newId = dao.insertDocument(newDoc)
+                val saved = newDoc.copy(id = newId)
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = "Saved ${saved.title}.pdf"
+                    openDocument(saved)
+                    onDone(saved)
+                }
+            }
+        }
+    }
+
     // --- Document Conversion Engine Integrations ---
 
     fun convertPdfToImages(
@@ -1183,7 +1659,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val docsDir = File(context.filesDir, "converted_pdfs").apply { if (!exists()) mkdirs() }
-            val cleanTitle = title.ifBlank { "Photos_Compilation" }.replace(" ", "_")
+            val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(title, fallback = "Photos_Compilation")
             val outFile = File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
 
             val success = DocumentConverterEngine.convertImagesToPdfAdvanced(
@@ -1195,7 +1671,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 compressionQuality = compressionQuality
             )
 
-            if (success) {
+            if (success && outFile.exists() && outFile.length() > 0L) {
                 val pages = countPdfPagesSafely(outFile)
 
                 val newDoc = DocumentEntity(
@@ -1213,6 +1689,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     onDone(inserted)
                 }
             } else {
+                runCatching { if (outFile.exists()) outFile.delete() }
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Failed to convert images to PDF"
                     onDone(null)
@@ -1229,10 +1706,8 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val docsDir = File(context.filesDir, "word_converted_pdfs").apply { if (!exists()) mkdirs() }
-            val cleanTitle = docTitle.ifBlank { "Word_Document" }
-                .replace(".docx", "")
-                .replace(".doc", "")
-                .replace(" ", "_")
+            val stripped = docTitle.replace(".docx", "", ignoreCase = true).replace(".doc", "", ignoreCase = true)
+            val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(stripped, fallback = "Word_Document")
             val outFile = File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
 
             val success = DocumentConverterEngine.convertWordToPdf(
@@ -1242,7 +1717,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 docTitle = cleanTitle
             )
 
-            if (success) {
+            if (success && outFile.exists() && outFile.length() > 0L) {
                 val pages = countPdfPagesSafely(outFile)
 
                 val newDoc = DocumentEntity(
@@ -1260,6 +1735,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     onDone(inserted)
                 }
             } else {
+                runCatching { if (outFile.exists()) outFile.delete() }
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Failed to convert Word document"
                     onDone(null)
@@ -1275,11 +1751,14 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val docsDir = File(context.filesDir, "word_exports").apply { if (!exists()) mkdirs() }
-            val cleanTitle = doc.title.replace(".pdf", "").replace(" ", "_")
+            val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(
+                doc.title.replace(".pdf", "", ignoreCase = true),
+                fallback = "Exported_Document"
+            )
             val outFile = File(docsDir, "${cleanTitle}_converted.docx")
             val sourceFile = File(doc.filePath)
 
-            val success = DocumentConverterEngine.convertPdfToWord(
+            val outcome = DocumentConverterEngine.convertPdfToWordDetailed(
                 context = context,
                 pdfFile = sourceFile,
                 outputDocxFile = outFile,
@@ -1287,11 +1766,11 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             )
 
             withContext(Dispatchers.Main) {
-                if (success) {
-                    _statusMessage.value = "Converted PDF to Word (.docx)!"
+                if (outcome.success) {
+                    _statusMessage.value = outcome.conversionNote ?: "Converted PDF to Word (.docx)!"
                     onDone(outFile)
                 } else {
-                    _statusMessage.value = "Failed to convert PDF to Word"
+                    _statusMessage.value = outcome.errorMessage ?: "Failed to convert PDF to Word"
                     onDone(null)
                 }
             }
@@ -1305,7 +1784,10 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val docsDir = File(context.filesDir, "txt_exports").apply { if (!exists()) mkdirs() }
-            val cleanTitle = doc.title.replace(".pdf", "").replace(" ", "_")
+            val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(
+                doc.title.replace(".pdf", "", ignoreCase = true),
+                fallback = "Exported_Text"
+            )
             val outFile = File(docsDir, "${cleanTitle}_converted.txt")
             val sourceFile = File(doc.filePath)
 
@@ -1321,6 +1803,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     _statusMessage.value = "Converted PDF to TXT!"
                     onDone(outFile)
                 } else {
+                    runCatching { if (outFile.exists()) outFile.delete() }
                     _statusMessage.value = "Failed to convert PDF to TXT"
                     onDone(null)
                 }
@@ -1336,9 +1819,8 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val docsDir = File(context.filesDir, "txt_converted_pdfs").apply { if (!exists()) mkdirs() }
-            val cleanTitle = docTitle.ifBlank { "Text_Document" }
-                .replace(".txt", "", ignoreCase = true)
-                .replace(" ", "_")
+            val stripped = docTitle.replace(".txt", "", ignoreCase = true)
+            val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(stripped, fallback = "Text_Document")
             val outFile = File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
 
             val success = DocumentConverterEngine.convertTxtToPdf(
@@ -1348,7 +1830,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 docTitle = cleanTitle
             )
 
-            if (success) {
+            if (success && outFile.exists() && outFile.length() > 0L) {
                 val pages = countPdfPagesSafely(outFile)
 
                 val newDoc = DocumentEntity(
@@ -1366,6 +1848,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     onDone(inserted)
                 }
             } else {
+                runCatching { if (outFile.exists()) outFile.delete() }
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Failed to convert TXT to PDF"
                     onDone(null)
@@ -1377,42 +1860,167 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     fun stampWatermarkOnDocument(
         doc: DocumentEntity,
         options: DocumentConverterEngine.WatermarkOptions,
+        overwriteOriginal: Boolean = false,
         onDone: (DocumentEntity?) -> Unit
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
-            val docsDir = File(context.filesDir, "watermarked_pdfs").apply { if (!exists()) mkdirs() }
-            val cleanTitle = "${doc.title.replace(".pdf", "")}_watermarked"
-            val outFile = File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
             val sourceFile = File(doc.filePath)
+            val cleanBase = StorageRenameCoordinator.sanitizeForStorageFileName(doc.title.replace(".pdf", "", ignoreCase = true))
+            val cleanTitle = "${cleanBase}_watermarked"
+            val outFile = if (overwriteOriginal) {
+                File(context.cacheDir, "wm_overwrite_${doc.id}_${System.currentTimeMillis()}.pdf")
+            } else {
+                val docsDir = File(context.filesDir, "watermarked_pdfs").apply { if (!exists()) mkdirs() }
+                File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
+            }
 
             val success = DocumentConverterEngine.stampWatermarkOnPdf(
                 sourcePdf = sourceFile,
                 outputPdf = outFile,
-                options = options
+                options = options,
+                context = context
             )
 
-            if (success) {
-                val pages = countPdfPagesSafely(outFile)
-
-                val newDoc = DocumentEntity(
-                    uriString = Uri.fromFile(outFile).toString(),
-                    title = cleanTitle,
-                    filePath = outFile.absolutePath,
-                    pageCount = pages,
-                    fileSizeBytes = outFile.length()
-                )
-                val id = dao.insertDocument(newDoc)
-                withContext(Dispatchers.Main) {
-                    _statusMessage.value = "Watermark stamped on $pages pages!"
-                    val inserted = newDoc.copy(id = id)
-                    openDocument(inserted)
-                    onDone(inserted)
+            if (success && outFile.exists() && outFile.length() > 0L) {
+                if (overwriteOriginal) {
+                    rendererManager?.close()
+                    rendererManager = null
+                    val committed = PdfBoxVectorEngine.commitTempFileAtomically(outFile, sourceFile)
+                    if (committed) {
+                        val pages = countPdfPagesSafely(sourceFile)
+                        val updatedDoc = doc.copy(
+                            pageCount = pages,
+                            fileSizeBytes = sourceFile.length(),
+                            lastOpenedTimestamp = System.currentTimeMillis()
+                        )
+                        dao.updateDocument(updatedDoc)
+                        cachedExtractedPath = null
+                        cachedLayoutFileKey = ""
+                        pageLayoutCache.clear()
+                        withContext(Dispatchers.Main) {
+                            _activeWatermark.value = null
+                            _statusMessage.value = "Vector watermark stamped on original PDF!"
+                            openDocument(updatedDoc)
+                            onDone(updatedDoc)
+                        }
+                    } else {
+                        runCatching { outFile.delete() }
+                        withContext(Dispatchers.Main) {
+                            _statusMessage.value = "Failed to overwrite original PDF"
+                            onDone(null)
+                        }
+                    }
+                } else {
+                    val pages = countPdfPagesSafely(outFile)
+                    val newDoc = DocumentEntity(
+                        uriString = Uri.fromFile(outFile).toString(),
+                        title = cleanTitle,
+                        filePath = outFile.absolutePath,
+                        pageCount = pages,
+                        fileSizeBytes = outFile.length(),
+                        folderCategory = doc.folderCategory
+                    )
+                    val id = dao.insertDocument(newDoc)
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value = "Watermark stamped on $pages pages!"
+                        val inserted = newDoc.copy(id = id)
+                        openDocument(inserted)
+                        onDone(inserted)
+                    }
                 }
             } else {
+                runCatching { if (outFile.exists()) outFile.delete() }
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Failed to apply watermark"
                     onDone(null)
+                }
+            }
+        }
+    }
+
+    fun applyPageNumbering(
+        doc: DocumentEntity,
+        options: PdfPageNumberingEngine.PageNumberingOptions,
+        overwriteOriginal: Boolean = false,
+        onDone: (DocumentEntity?) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val sourceFile = File(doc.filePath)
+            val cleanBase = StorageRenameCoordinator.sanitizeForStorageFileName(doc.title.replace(".pdf", "", ignoreCase = true))
+            val outFile = if (overwriteOriginal) {
+                File(context.cacheDir, "pgnum_overwrite_${doc.id}_${System.currentTimeMillis()}.pdf")
+            } else {
+                val outDir = File(context.filesDir, "numbered_pdfs").apply { if (!exists()) mkdirs() }
+                var candidate = File(outDir, "${cleanBase}_numbered.pdf")
+                var idx = 1
+                while (candidate.exists()) {
+                    candidate = File(outDir, "${cleanBase}_numbered_$idx.pdf")
+                    idx++
+                }
+                candidate
+            }
+
+            val success = PdfPageNumberingEngine.stampPageNumbers(
+                context = context,
+                sourceFile = sourceFile,
+                outputFile = outFile,
+                options = options
+            )
+
+            if (!success || !outFile.exists() || outFile.length() == 0L) {
+                runCatching { outFile.delete() }
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = "Failed to apply page numbers (check range or encryption)"
+                    onDone(null)
+                }
+                return@launch
+            }
+
+            if (overwriteOriginal) {
+                rendererManager?.close()
+                rendererManager = null
+                val committed = PdfBoxVectorEngine.commitTempFileAtomically(outFile, sourceFile)
+                if (committed) {
+                    val pages = countPdfPagesSafely(sourceFile)
+                    val updatedDoc = doc.copy(
+                        pageCount = pages,
+                        fileSizeBytes = sourceFile.length(),
+                        lastOpenedTimestamp = System.currentTimeMillis()
+                    )
+                    dao.updateDocument(updatedDoc)
+                    cachedExtractedPath = null
+                    cachedLayoutFileKey = ""
+                    pageLayoutCache.clear()
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value = "Vector page numbers added to PDF!"
+                        openDocument(updatedDoc)
+                        onDone(updatedDoc)
+                    }
+                } else {
+                    runCatching { outFile.delete() }
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value = "Failed to overwrite original PDF"
+                        onDone(null)
+                    }
+                }
+            } else {
+                val pages = countPdfPagesSafely(outFile)
+                val newDoc = DocumentEntity(
+                    uriString = Uri.fromFile(outFile).toString(),
+                    title = outFile.nameWithoutExtension,
+                    filePath = outFile.absolutePath,
+                    pageCount = pages,
+                    fileSizeBytes = outFile.length(),
+                    folderCategory = doc.folderCategory
+                )
+                val id = dao.insertDocument(newDoc)
+                val inserted = newDoc.copy(id = id)
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = "Saved ${inserted.title}.pdf with vector page numbers!"
+                    openDocument(inserted)
+                    onDone(inserted)
                 }
             }
         }
@@ -1439,11 +2047,14 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             val docsDir = File(context.filesDir, "scanned_pdfs")
             if (!docsDir.exists()) docsDir.mkdirs()
 
-            val cleanTitle = title.ifBlank { "Scan_${System.currentTimeMillis()}" }
-            val outFile = File(docsDir, "${cleanTitle.replace(' ', '_')}.pdf")
+            val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(
+                title,
+                fallback = "Scan_${System.currentTimeMillis()}"
+            )
+            val outFile = File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
 
             val success = PdfExportEngine.convertImagesToPdf(context, imageUris, outFile)
-            if (success) {
+            if (success && outFile.exists() && outFile.length() > 0L) {
                 val pages = countPdfPagesSafely(outFile)
 
                 val newDoc = DocumentEntity(
@@ -1460,6 +2071,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     onDone()
                 }
             } else {
+                runCatching { if (outFile.exists()) outFile.delete() }
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Failed to convert images to PDF"
                     onDone()
@@ -1474,12 +2086,15 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             val docsDir = File(context.filesDir, "merged_pdfs")
             if (!docsDir.exists()) docsDir.mkdirs()
 
-            val cleanTitle = mergedTitle.ifBlank { "Merged_${System.currentTimeMillis()}" }
-            val outFile = File(docsDir, "${cleanTitle.replace(' ', '_')}.pdf")
+            val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(
+                mergedTitle,
+                fallback = "Merged_${System.currentTimeMillis()}"
+            )
+            val outFile = File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
 
             val files = docsToMerge.map { File(it.filePath) }
             val success = PdfExportEngine.mergePdfs(files, outFile)
-            if (success) {
+            if (success && outFile.exists() && outFile.length() > 0L) {
                 val pages = countPdfPagesSafely(outFile)
 
                 val newDoc = DocumentEntity(
@@ -1496,6 +2111,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     onDone()
                 }
             } else {
+                runCatching { if (outFile.exists()) outFile.delete() }
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Failed to merge PDF documents"
                     onDone()
@@ -1515,13 +2131,14 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             val docsDir = File(context.filesDir, "merged_pdfs")
             if (!docsDir.exists()) docsDir.mkdirs()
 
-            val cleanTitle = mergedTitle.trim().ifBlank {
-                "Merged_${java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.getDefault()).format(java.util.Date())}"
-            }
-            val outFile = File(docsDir, "${cleanTitle.replace(' ', '_')}.pdf")
+            val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(
+                mergedTitle,
+                fallback = "Merged_${java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.getDefault()).format(java.util.Date())}"
+            )
+            val outFile = File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
 
             val success = PdfExportEngine.mergePdfsFromUris(context, pdfItems, outFile, insertSeparators)
-            if (success) {
+            if (success && outFile.exists() && outFile.length() > 0L) {
                 val pages = countPdfPagesSafely(outFile)
 
                 val newDoc = DocumentEntity(
@@ -1538,6 +2155,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     onDone(insertedDoc)
                 }
             } else {
+                runCatching { if (outFile.exists()) outFile.delete() }
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Failed to merge PDF documents"
                     onDone(null)
@@ -1551,12 +2169,14 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         includedIndices: List<Int>,
         rotations: Map<Int, Int>,
         newTitle: String,
+        overwriteOriginal: Boolean = false,
         onDone: () -> Unit
     ) {
         organizeDocumentPagesWithRotations(
             doc = doc,
             orderedPages = includedIndices.map { idx -> idx to (rotations[idx] ?: 0) },
             newTitle = newTitle,
+            overwriteOriginal = overwriteOriginal,
             onDone = onDone
         )
     }
@@ -1565,35 +2185,76 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         doc: DocumentEntity,
         orderedPages: List<Pair<Int, Int>>,
         newTitle: String,
+        overwriteOriginal: Boolean = false,
         onDone: () -> Unit
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
-            val docsDir = File(context.filesDir, "organized_pdfs")
-            if (!docsDir.exists()) docsDir.mkdirs()
-
-            val cleanTitle = newTitle.ifBlank { "${doc.title}_organized" }
-            val outFile = File(docsDir, "${cleanTitle.replace(' ', '_')}.pdf")
             val source = File(doc.filePath)
+            val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(
+                newTitle,
+                fallback = "${doc.title}_organized"
+            )
+            val outFile = if (overwriteOriginal) {
+                File(context.cacheDir, "org_overwrite_${doc.id}_${System.currentTimeMillis()}.pdf")
+            } else {
+                val docsDir = File(context.filesDir, "organized_pdfs").apply { if (!exists()) mkdirs() }
+                File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
+            }
 
-            val success = PdfExportEngine.organizePagesWithRotations(source, orderedPages, outFile)
-            if (success) {
-                val pages = countPdfPagesSafely(outFile)
-
-                val newDoc = DocumentEntity(
-                    uriString = Uri.fromFile(outFile).toString(),
-                    title = cleanTitle,
-                    filePath = outFile.absolutePath,
-                    pageCount = pages,
-                    fileSizeBytes = outFile.length()
-                )
-                val id = dao.insertDocument(newDoc)
-                withContext(Dispatchers.Main) {
-                    _statusMessage.value = "Pages organized into new PDF!"
-                    openDocument(newDoc.copy(id = id))
-                    onDone()
+            val success = PdfExportEngine.organizePagesWithRotations(
+                sourceFile = source,
+                orderedPages = orderedPages,
+                outputFile = outFile,
+                context = context
+            )
+            if (success && outFile.exists() && outFile.length() > 0L) {
+                if (overwriteOriginal) {
+                    rendererManager?.close()
+                    rendererManager = null
+                    val committed = PdfBoxVectorEngine.commitTempFileAtomically(outFile, source)
+                    if (committed) {
+                        val pages = countPdfPagesSafely(source)
+                        val updatedDoc = doc.copy(
+                            pageCount = pages,
+                            fileSizeBytes = source.length(),
+                            lastOpenedTimestamp = System.currentTimeMillis()
+                        )
+                        dao.updateDocument(updatedDoc)
+                        cachedExtractedPath = null
+                        cachedLayoutFileKey = ""
+                        pageLayoutCache.clear()
+                        withContext(Dispatchers.Main) {
+                            _statusMessage.value = "Updated original PDF ($pages pages) losslessly!"
+                            openDocument(updatedDoc)
+                            onDone()
+                        }
+                    } else {
+                        runCatching { outFile.delete() }
+                        withContext(Dispatchers.Main) {
+                            _statusMessage.value = "Failed to overwrite original PDF"
+                            onDone()
+                        }
+                    }
+                } else {
+                    val pages = countPdfPagesSafely(outFile)
+                    val newDoc = DocumentEntity(
+                        uriString = Uri.fromFile(outFile).toString(),
+                        title = cleanTitle,
+                        filePath = outFile.absolutePath,
+                        pageCount = pages,
+                        fileSizeBytes = outFile.length(),
+                        folderCategory = doc.folderCategory
+                    )
+                    val id = dao.insertDocument(newDoc)
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value = "Pages organized into new PDF!"
+                        openDocument(newDoc.copy(id = id))
+                        onDone()
+                    }
                 }
             } else {
+                runCatching { if (outFile.exists()) outFile.delete() }
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Failed to organize pages"
                     onDone()
@@ -1670,12 +2331,20 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             val docsDir = File(context.filesDir, "extracted_pdfs")
             if (!docsDir.exists()) docsDir.mkdirs()
 
-            val cleanTitle = newTitle.ifBlank { "${doc.title}_extracted" }
-            val outFile = File(docsDir, "${cleanTitle.replace(' ', '_')}.pdf")
+            val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(
+                newTitle,
+                fallback = "${doc.title}_extracted"
+            )
+            val outFile = File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
             val source = File(doc.filePath)
 
-            val success = PdfExportEngine.organizePagesWithRotations(source, orderedPages, outFile)
-            if (success) {
+            val success = PdfExportEngine.organizePagesWithRotations(
+                sourceFile = source,
+                orderedPages = orderedPages,
+                outputFile = outFile,
+                context = context
+            )
+            if (success && outFile.exists() && outFile.length() > 0L) {
                 val pages = countPdfPagesSafely(outFile)
 
                 val newDoc = DocumentEntity(
@@ -1692,6 +2361,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     onDone()
                 }
             } else {
+                runCatching { if (outFile.exists()) outFile.delete() }
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Failed to extract pages"
                     onDone()
@@ -1704,39 +2374,75 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         doc: DocumentEntity,
         slots: List<PdfExportEngine.PageSlotSpec>,
         newTitle: String,
+        overwriteOriginal: Boolean = false,
         onDone: () -> Unit
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
-            val docsDir = File(context.filesDir, "organized_pdfs").apply { if (!exists()) mkdirs() }
+            val source = File(doc.filePath)
             val cleanTitle = StorageRenameCoordinator.sanitizeForStorageFileName(
                 newTitle,
                 fallback = "${doc.title}_organized"
             )
-            val outFile = File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
+            val outFile = if (overwriteOriginal) {
+                File(context.cacheDir, "org_adv_overwrite_${doc.id}_${System.currentTimeMillis()}.pdf")
+            } else {
+                val docsDir = File(context.filesDir, "organized_pdfs").apply { if (!exists()) mkdirs() }
+                File(docsDir, "${cleanTitle}_${System.currentTimeMillis()}.pdf")
+            }
             val success = PdfExportEngine.organizePagesAdvanced(
                 context = context,
-                sourceFile = File(doc.filePath),
+                sourceFile = source,
                 slots = slots,
                 outputFile = outFile
             )
             if (success && outFile.exists() && outFile.length() > 0L) {
-                val pages = countPdfPagesSafely(outFile)
-                val newDoc = DocumentEntity(
-                    uriString = Uri.fromFile(outFile).toString(),
-                    title = cleanTitle,
-                    filePath = outFile.absolutePath,
-                    pageCount = pages,
-                    fileSizeBytes = outFile.length(),
-                    folderCategory = doc.folderCategory
-                )
-                val id = dao.insertDocument(newDoc)
-                withContext(Dispatchers.Main) {
-                    _statusMessage.value = "Updated document ($pages pages) saved!"
-                    openDocument(newDoc.copy(id = id))
-                    onDone()
+                if (overwriteOriginal) {
+                    rendererManager?.close()
+                    rendererManager = null
+                    val committed = PdfBoxVectorEngine.commitTempFileAtomically(outFile, source)
+                    if (committed) {
+                        val pages = countPdfPagesSafely(source)
+                        val updatedDoc = doc.copy(
+                            pageCount = pages,
+                            fileSizeBytes = source.length(),
+                            lastOpenedTimestamp = System.currentTimeMillis()
+                        )
+                        dao.updateDocument(updatedDoc)
+                        cachedExtractedPath = null
+                        cachedLayoutFileKey = ""
+                        pageLayoutCache.clear()
+                        withContext(Dispatchers.Main) {
+                            _statusMessage.value = "Updated original document ($pages pages) losslessly!"
+                            openDocument(updatedDoc)
+                            onDone()
+                        }
+                    } else {
+                        runCatching { outFile.delete() }
+                        withContext(Dispatchers.Main) {
+                            _statusMessage.value = "Failed to overwrite original PDF"
+                            onDone()
+                        }
+                    }
+                } else {
+                    val pages = countPdfPagesSafely(outFile)
+                    val newDoc = DocumentEntity(
+                        uriString = Uri.fromFile(outFile).toString(),
+                        title = cleanTitle,
+                        filePath = outFile.absolutePath,
+                        pageCount = pages,
+                        fileSizeBytes = outFile.length(),
+                        folderCategory = doc.folderCategory
+                    )
+                    val id = dao.insertDocument(newDoc)
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value = "Updated document ($pages pages) saved!"
+                        openDocument(newDoc.copy(id = id))
+                        onDone()
+                    }
                 }
             } else {
+                runCatching { if (outFile.exists()) outFile.delete() }
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Failed to organize pages"
                     onDone()
@@ -1852,6 +2558,10 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
     fun batchDeleteDocuments(docs: List<DocumentEntity>) {
         viewModelScope.launch(Dispatchers.IO) {
+            val activeId = _currentDocument.value?.id
+            if (activeId != null && docs.any { it.id == activeId }) {
+                clearActiveDocumentSession()
+            }
             docs.forEach { doc ->
                 dao.clearAllAnnotationsForDoc(doc.id)
                 dao.deleteDocument(doc)
@@ -1876,6 +2586,29 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         keyLengthBits: Int,
         onDone: (Result<DocumentEntity>) -> Unit
     ) {
+        protectPdfWithPassword(
+            sourceFile = sourceFile,
+            baseTitle = baseTitle,
+            userPassword = userPassword,
+            ownerPassword = ownerPassword,
+            permissions = PdfSecurityEngine.PermissionOptions(
+                allowPrinting = allowPrinting,
+                allowPrintingFaithful = allowPrinting,
+                allowCopying = allowCopying,
+                keyLengthBits = keyLengthBits
+            ),
+            onDone = onDone
+        )
+    }
+
+    fun protectPdfWithPassword(
+        sourceFile: File,
+        baseTitle: String,
+        userPassword: String,
+        ownerPassword: String,
+        permissions: PdfSecurityEngine.PermissionOptions,
+        onDone: (Result<DocumentEntity>) -> Unit
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val secDir = File(context.filesDir, "secured_pdfs").apply { if (!exists()) mkdirs() }
@@ -1892,9 +2625,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 outputFile = outFile,
                 userPassword = userPassword,
                 ownerPassword = ownerPassword,
-                allowPrinting = allowPrinting,
-                allowCopying = allowCopying,
-                keyLengthBits = keyLengthBits
+                permissions = permissions
             )
             if (res.isSuccess) {
                 val pages = runCatching { countPdfPagesSafely(outFile) }.getOrDefault(0)
@@ -1909,7 +2640,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 val id = dao.insertDocument(newDoc)
                 val saved = newDoc.copy(id = id)
                 withContext(Dispatchers.Main) {
-                    _statusMessage.value = "PDF encrypted (AES-$keyLengthBits) -> ${saved.title}.pdf"
+                    _statusMessage.value = "PDF encrypted (AES-${permissions.keyLengthBits}) -> ${saved.title}.pdf"
                     onDone(Result.success(saved))
                 }
             } else {
@@ -2074,7 +2805,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             var succeeded = 0
             docs.forEachIndexed { idx, doc ->
                 val dest = File(outDir, "${StorageRenameCoordinator.sanitizeForStorageFileName(doc.title)}_watermarked_${System.currentTimeMillis()}.pdf")
-                val ok = DocumentConverterEngine.stampWatermarkOnPdf(File(doc.filePath), dest, options)
+                val ok = DocumentConverterEngine.stampWatermarkOnPdf(File(doc.filePath), dest, options, context = context)
                 if (ok && dest.exists() && dest.length() > 0L) {
                     val pages = runCatching { countPdfPagesSafely(dest) }.getOrDefault(doc.pageCount)
                     val newDoc = DocumentEntity(
@@ -2199,7 +2930,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Digital Signature Stamping onto Active Document ---
+    // --- Digital Signature Stamping onto Active or Target Document ---
     fun stampSignature(
         pageIndex: Int,
         isTyped: Boolean,
@@ -2209,9 +2940,14 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         posX: Float = 0.60f,
         posY: Float = 0.80f,
         saveToVault: Boolean = false,
-        vaultTitle: String = "My Signature"
+        vaultTitle: String = "My Signature",
+        targetDoc: DocumentEntity? = null,
+        rotationDegrees: Float = 0f,
+        printedName: String = "",
+        dateStamp: String = "",
+        extraDataOverride: String? = null
     ) {
-        val doc = _currentDocument.value ?: return
+        val doc = targetDoc ?: _currentDocument.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
             if (saveToVault) {
                 val pathsToStore = if (isTyped) {
@@ -2231,6 +2967,14 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
+            val encodedMeta = extraDataOverride ?: PdfBoxVectorEngine.encodeSignatureMetadata(
+                PdfBoxVectorEngine.SignatureMetadata(
+                    rotationDegrees = rotationDegrees,
+                    printedName = printedName,
+                    dateStamp = dateStamp
+                )
+            )
+
             val annotation = AnnotationEntity(
                 documentId = doc.id,
                 pageIndex = pageIndex,
@@ -2242,15 +2986,454 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 posX = posX,
                 posY = posY,
                 width = if (isTyped) 0f else 0.30f,
-                height = if (isTyped) 0f else 0.12f
+                height = if (isTyped) 0f else 0.12f,
+                extraData = encodedMeta
             )
-            val id = dao.insertAnnotation(annotation)
-            _currentAnnotations.value = _currentAnnotations.value + annotation.copy(id = id)
+            annotationMutex.withLock {
+                val id = dao.insertAnnotation(annotation)
+                val saved = annotation.copy(id = id)
+                if (_currentDocument.value?.id == doc.id) {
+                    _currentAnnotations.update { it + saved }
+                    undoStack.addLast(AnnotationAction.Added(saved))
+                    redoStack.clear()
+                    syncUndoRedoFlags()
+                }
+            }
 
             withContext(Dispatchers.Main) {
-                setCurrentPage(pageIndex)
+                if (_currentDocument.value?.id == doc.id) {
+                    setCurrentPage(pageIndex)
+                } else {
+                    val updatedTarget = doc.copy(lastReadPage = pageIndex)
+                    openDocument(updatedTarget)
+                }
                 _statusMessage.value = "Signature stamped on Page ${pageIndex + 1}!"
                 _isSignatureDialogVisible.value = false
+            }
+        }
+    }
+
+    fun scrubPdfMetadata(
+        doc: DocumentEntity?,
+        sourceFile: File,
+        password: String = "",
+        saveAsNewCopy: Boolean = false,
+        onDone: (Result<String>) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val outFile = if (doc != null && !saveAsNewCopy) {
+                sourceFile
+            } else {
+                val dir = File(context.filesDir, "scrubbed_pdfs").apply { if (!exists()) mkdirs() }
+                val base = StorageRenameCoordinator.sanitizeForStorageFileName(
+                    doc?.title ?: sourceFile.nameWithoutExtension,
+                    "Document"
+                )
+                var candidate = File(dir, "${base}_clean.pdf")
+                var idx = 1
+                while (candidate.exists()) {
+                    candidate = File(dir, "${base}_clean_$idx.pdf")
+                    idx++
+                }
+                candidate
+            }
+
+            val res = PdfSecurityEngine.scrubAllMetadata(
+                context = context,
+                sourceFile = sourceFile,
+                outputFile = outFile,
+                password = password
+            )
+            if (res.isSuccess) {
+                if (doc != null && !saveAsNewCopy) {
+                    dao.updateDocumentMetadata(
+                        id = doc.id,
+                        author = "",
+                        subject = "",
+                        keywords = "",
+                        fileSizeBytes = outFile.length()
+                    )
+                } else if (saveAsNewCopy) {
+                    val pages = runCatching { countPdfPagesSafely(outFile) }.getOrDefault(doc?.pageCount ?: 1)
+                    dao.insertDocument(
+                        DocumentEntity(
+                            uriString = Uri.fromFile(outFile).toString(),
+                            title = outFile.nameWithoutExtension,
+                            filePath = outFile.absolutePath,
+                            pageCount = pages,
+                            fileSizeBytes = outFile.length(),
+                            lastOpenedTimestamp = System.currentTimeMillis()
+                        )
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    val msg = "Privacy scrubber verified: Info & XMP metadata stripped from ${outFile.name}"
+                    _statusMessage.value = msg
+                    onDone(Result.success(msg))
+                }
+            } else {
+                val err = res.exceptionOrNull() ?: IllegalStateException("Privacy scrub failed.")
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = err.localizedMessage ?: "Privacy scrub failed."
+                    onDone(Result.failure(err))
+                }
+            }
+        }
+    }
+
+    fun findRedactionMatches(
+        query: String,
+        preset: PdfRedactionEngine.SensitivePatternPreset,
+        currentPageOnly: Boolean,
+        onResult: (Result<List<PdfRedactionEngine.SearchRedactMatch>>) -> Unit
+    ) {
+        val doc = _currentDocument.value ?: run {
+            onResult(Result.failure(IllegalStateException("Open a PDF first.")))
+            return
+        }
+        val pageFilter = if (currentPageOnly) _currentPage.value else null
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = PdfRedactionEngine.findRedactionMatches(
+                context = getApplication(),
+                pdfFile = File(doc.filePath),
+                query = query,
+                preset = preset,
+                pageIndexFilter = pageFilter
+            )
+            withContext(Dispatchers.Main) {
+                onResult(res)
+            }
+        }
+    }
+
+    fun queueSearchRedactionMatches(
+        matches: List<PdfRedactionEngine.SearchRedactMatch>,
+        onDone: (Int) -> Unit = {}
+    ) {
+        val doc = _currentDocument.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            var count = 0
+            annotationMutex.withLock {
+                for (match in matches) {
+                    for (box in match.boxes) {
+                        val ann = AnnotationEntity(
+                            documentId = doc.id,
+                            pageIndex = match.pageIndex,
+                            type = "REDACT",
+                            posX = box.left,
+                            posY = box.top,
+                            width = box.width,
+                            height = box.height,
+                            colorHex = 0xFF000000L,
+                            textContent = match.matchedText
+                        )
+                        val id = dao.insertAnnotation(ann)
+                        val saved = ann.copy(id = id)
+                        if (_currentDocument.value?.id == doc.id) {
+                            _currentAnnotations.update { it + saved }
+                        }
+                        count++
+                    }
+                }
+            }
+            withContext(Dispatchers.Main) {
+                if (count > 0) {
+                    _statusMessage.value = "Queued $count redaction box(es) across ${matches.map { it.pageIndex }.distinct().size} page(s)."
+                }
+                onDone(count)
+            }
+        }
+    }
+
+    fun auditPendingRedactions(
+        doc: DocumentEntity,
+        onResult: (PdfRedactionEngine.RedactionAuditSummary) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val allAnns = dao.getAllAnnotationsForDoc(doc.id)
+            val summary = PdfRedactionEngine.auditPendingRedactions(
+                context = getApplication(),
+                pdfFile = File(doc.filePath),
+                annotations = allAnns
+            )
+            withContext(Dispatchers.Main) {
+                onResult(summary)
+            }
+        }
+    }
+
+    // --- Private Document Vault (Feature 16) ---
+    fun setVaultUnlocked(unlocked: Boolean) {
+        _isVaultUnlocked.value = unlocked
+        if (!unlocked) {
+            lockVaultAndWipeDecrypted()
+        } else {
+            vaultBackgroundTimestampMs = 0L
+        }
+    }
+
+    fun lockVaultAndWipeDecrypted() {
+        _isVaultUnlocked.value = false
+        wipeActiveVaultPreviewIfNeeded()
+        viewModelScope.launch(Dispatchers.IO) {
+            VaultCryptoEngine.wipeEphemeralDirectory(getApplication())
+        }
+    }
+
+    fun onAppBackgrounded() {
+        if (!_isVaultUnlocked.value) return
+        val timeoutSec = VaultPreferences.getAutoLockSeconds(getApplication())
+        if (timeoutSec == VaultPreferences.AUTO_LOCK_IMMEDIATE) {
+            lockVaultAndWipeDecrypted()
+        } else {
+            vaultBackgroundTimestampMs = System.currentTimeMillis()
+        }
+    }
+
+    fun onAppForegrounded() {
+        if (!_isVaultUnlocked.value) return
+        val bgAt = vaultBackgroundTimestampMs
+        if (bgAt > 0L) {
+            val timeoutMs = VaultPreferences.getAutoLockSeconds(getApplication()) * 1000L
+            if (System.currentTimeMillis() - bgAt >= timeoutMs) {
+                lockVaultAndWipeDecrypted()
+            }
+            vaultBackgroundTimestampMs = 0L
+        }
+    }
+
+    fun setVaultAutoLockSeconds(seconds: Int) {
+        VaultPreferences.setAutoLockSeconds(getApplication(), seconds)
+    }
+
+    private fun wipeActiveVaultPreviewIfNeeded() {
+        val activeEphemeral = _activeVaultEphemeralFile.value ?: return
+        _activeVaultEphemeralFile.value = null
+        val curDoc = _currentDocument.value
+        if (curDoc != null && curDoc.filePath == activeEphemeral.absolutePath) {
+            rendererManager?.close()
+            rendererManager = null
+            _currentDocument.value = null
+            _pageBitmaps.value = emptyMap()
+        }
+        VaultCryptoEngine.wipeFileSecurely(activeEphemeral)
+    }
+
+    fun moveDocumentToVault(
+        doc: DocumentEntity,
+        onDone: (Result<VaultDocumentEntity>) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val sourceFile = File(doc.filePath)
+            if (!sourceFile.exists() || sourceFile.length() == 0L) {
+                val err = IllegalStateException("Document file does not exist.")
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = err.message
+                    onDone(Result.failure(err))
+                }
+                return@launch
+            }
+
+            val vaultDir = VaultCryptoEngine.getVaultStorageDir(context)
+            val safeName = StorageRenameCoordinator.sanitizeForStorageFileName(doc.title, fallback = "VaultDoc")
+            val encFile = File(vaultDir, "${safeName}_${System.currentTimeMillis()}.vault")
+            val encResult = VaultCryptoEngine.encryptFile(sourceFile, encFile)
+            if (encResult.isFailure) {
+                val err = encResult.exceptionOrNull() ?: IllegalStateException("Vault encryption failed.")
+                encFile.delete()
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = err.localizedMessage ?: "Vault encryption failed."
+                    onDone(Result.failure(err))
+                }
+                return@launch
+            }
+
+            val entity = VaultDocumentEntity(
+                title = doc.title,
+                encryptedFilePath = encFile.absolutePath,
+                originalFileSizeBytes = sourceFile.length(),
+                pageCount = doc.pageCount,
+                folderCategory = doc.folderCategory,
+                author = doc.author,
+                subject = doc.subject,
+                keywords = doc.keywords
+            )
+            val newId = dao.insertVaultDocument(entity)
+            val savedEntity = entity.copy(id = newId)
+
+            // Remove unencrypted copy from main library & internal managed storage if local
+            dao.clearAllAnnotationsForDoc(doc.id)
+            dao.deleteDocument(doc)
+            if (sourceFile.absolutePath.startsWith(context.filesDir.absolutePath)) {
+                VaultCryptoEngine.wipeFileSecurely(sourceFile)
+            }
+
+            withContext(Dispatchers.Main) {
+                _statusMessage.value = "Moved \"${doc.title}\" to encrypted Private Vault."
+                onDone(Result.success(savedEntity))
+            }
+        }
+    }
+
+    fun importPdfToVault(
+        uri: Uri,
+        onDone: (Result<VaultDocumentEntity>) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val ephemDir = VaultCryptoEngine.getEphemeralCacheDir(context)
+            val tmpPlain = File(ephemDir, ".import_tmp_${System.nanoTime()}.pdf")
+            try {
+                var displayName = uri.lastPathSegment?.substringAfterLast('/')?.removeSuffix(".pdf") ?: "Vault Document"
+                try {
+                    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0 && c.moveToFirst()) {
+                            displayName = c.getString(idx)?.removeSuffix(".pdf") ?: displayName
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tmpPlain).use { out -> input.copyTo(out) }
+                    true
+                } ?: false
+                if (!copied || !tmpPlain.exists() || tmpPlain.length() == 0L) {
+                    throw IllegalStateException("Could not read selected PDF.")
+                }
+
+                val pages = runCatching { countPdfPagesSafely(tmpPlain) }.getOrDefault(0)
+                val vaultDir = VaultCryptoEngine.getVaultStorageDir(context)
+                val safeName = StorageRenameCoordinator.sanitizeForStorageFileName(displayName, fallback = "VaultDoc")
+                val encFile = File(vaultDir, "${safeName}_${System.currentTimeMillis()}.vault")
+                VaultCryptoEngine.encryptFile(tmpPlain, encFile).getOrThrow()
+
+                val entity = VaultDocumentEntity(
+                    title = displayName,
+                    encryptedFilePath = encFile.absolutePath,
+                    originalFileSizeBytes = tmpPlain.length(),
+                    pageCount = pages
+                )
+                val newId = dao.insertVaultDocument(entity)
+                val saved = entity.copy(id = newId)
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = "Imported \"$displayName\" into encrypted Private Vault."
+                    onDone(Result.success(saved))
+                }
+            } catch (t: Throwable) {
+                val err = if (t is Exception) t else RuntimeException(t)
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = err.localizedMessage ?: "Vault import failed."
+                    onDone(Result.failure(err))
+                }
+            } finally {
+                VaultCryptoEngine.wipeFileSecurely(tmpPlain)
+            }
+        }
+    }
+
+    fun openVaultDocumentTemporarily(vaultDoc: VaultDocumentEntity) {
+        if (!_isVaultUnlocked.value) {
+            _statusMessage.value = "Unlock Private Vault first."
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val encFile = File(vaultDoc.encryptedFilePath)
+            val ephemDir = VaultCryptoEngine.getEphemeralCacheDir(context)
+            val safeName = StorageRenameCoordinator.sanitizeForStorageFileName(vaultDoc.title, "VaultDoc")
+            val tempPlain = File(ephemDir, "${safeName}_preview_${System.currentTimeMillis()}.pdf")
+
+            val res = VaultCryptoEngine.decryptFileToTarget(encFile, tempPlain)
+            if (res.isFailure) {
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to decrypt vault document."
+                }
+                return@launch
+            }
+
+            dao.updateVaultLastAccessed(vaultDoc.id)
+            val pageCount = runCatching { countPdfPagesSafely(tempPlain) }.getOrDefault(vaultDoc.pageCount.coerceAtLeast(1))
+            val ephemeralDoc = DocumentEntity(
+                id = -vaultDoc.id.coerceAtLeast(1L),
+                uriString = Uri.fromFile(tempPlain).toString(),
+                title = "${vaultDoc.title} (Vault)",
+                filePath = tempPlain.absolutePath,
+                pageCount = pageCount,
+                fileSizeBytes = tempPlain.length(),
+                folderCategory = "Vault"
+            )
+            withContext(Dispatchers.Main) {
+                wipeActiveVaultPreviewIfNeeded()
+                _activeVaultEphemeralFile.value = tempPlain
+                openDocument(ephemeralDoc)
+            }
+        }
+    }
+
+    fun restoreVaultDocumentToLibrary(
+        vaultDoc: VaultDocumentEntity,
+        onDone: (Result<DocumentEntity>) -> Unit = {}
+    ) {
+        if (!_isVaultUnlocked.value) {
+            onDone(Result.failure(IllegalStateException("Unlock Private Vault first.")))
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val restoreDir = File(context.filesDir, "restored_pdfs").apply { if (!exists()) mkdirs() }
+            val safeName = StorageRenameCoordinator.sanitizeForStorageFileName(vaultDoc.title, "Restored")
+            var outFile = File(restoreDir, "$safeName.pdf")
+            var idx = 1
+            while (outFile.exists()) {
+                outFile = File(restoreDir, "${safeName}_$idx.pdf")
+                idx++
+            }
+            val encFile = File(vaultDoc.encryptedFilePath)
+            val decRes = VaultCryptoEngine.decryptFileToTarget(encFile, outFile)
+            if (decRes.isFailure) {
+                val err = decRes.exceptionOrNull() ?: IllegalStateException("Decryption failed.")
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = err.localizedMessage ?: "Restore failed."
+                    onDone(Result.failure(err))
+                }
+                return@launch
+            }
+
+            val pages = runCatching { countPdfPagesSafely(outFile) }.getOrDefault(vaultDoc.pageCount.coerceAtLeast(1))
+            val restoredDoc = DocumentEntity(
+                uriString = Uri.fromFile(outFile).toString(),
+                title = vaultDoc.title,
+                filePath = outFile.absolutePath,
+                pageCount = pages,
+                fileSizeBytes = outFile.length(),
+                folderCategory = if (vaultDoc.folderCategory == "Vault") "General" else vaultDoc.folderCategory,
+                author = vaultDoc.author,
+                subject = vaultDoc.subject,
+                keywords = vaultDoc.keywords,
+                lastOpenedTimestamp = System.currentTimeMillis()
+            )
+            val newDocId = dao.insertDocument(restoredDoc)
+            dao.deleteVaultDocument(vaultDoc)
+            VaultCryptoEngine.wipeFileSecurely(encFile)
+
+            val savedDoc = restoredDoc.copy(id = newDocId)
+            withContext(Dispatchers.Main) {
+                _statusMessage.value = "Restored \"${vaultDoc.title}\" back to Library."
+                onDone(Result.success(savedDoc))
+            }
+        }
+    }
+
+    fun deleteVaultDocument(vaultDoc: VaultDocumentEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            dao.deleteVaultDocument(vaultDoc)
+            VaultCryptoEngine.wipeFileSecurely(File(vaultDoc.encryptedFilePath))
+            VaultCryptoEngine.wipeFileSecurely(File(vaultDoc.encryptedThumbPath))
+            withContext(Dispatchers.Main) {
+                _statusMessage.value = "Deleted \"${vaultDoc.title}\" permanently from Vault."
             }
         }
     }
@@ -2297,5 +3480,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         rendererManager?.close()
         ttsManager.shutdown()
+        VaultCryptoEngine.wipeFileSecurely(_activeVaultEphemeralFile.value)
+        VaultCryptoEngine.wipeEphemeralDirectory(getApplication())
     }
 }

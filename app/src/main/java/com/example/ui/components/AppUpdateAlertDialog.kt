@@ -248,7 +248,7 @@ fun AppUpdateAlertDialog(
                     .height(48.dp)
                     .testTag("maybe_later_button"),
                 shape = RoundedCornerShape(14.dp),
-                border = ButtonDefaults.outlinedButtonBorder.copy(
+                border = ButtonDefaults.outlinedButtonBorder(enabled = true).copy(
                     brush = Brush.horizontalGradient(listOf(AdfBorderSubtle, AdfBorderSubtle))
                 ),
                 colors = ButtonDefaults.outlinedButtonColors(
@@ -275,12 +275,6 @@ fun AppUpdateAlertDialog(
 @Composable
 fun RichReleaseNotesRenderer(notesText: String) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val imageLoader = remember(context) {
-        coil.ImageLoader.Builder(context)
-            .crossfade(true)
-            .build()
-    }
-
     val rawNotes = notesText.ifBlank { "Performance improvements, stability fixes, and enhanced PDF viewing features." }
 
     val lines = rawNotes.lines()
@@ -310,7 +304,6 @@ fun RichReleaseNotesRenderer(notesText: String) {
                 ) {
                     coil.compose.AsyncImage(
                         model = imageUrl,
-                        imageLoader = imageLoader,
                         contentDescription = "Release Media Preview",
                         modifier = Modifier
                             .fillMaxWidth()

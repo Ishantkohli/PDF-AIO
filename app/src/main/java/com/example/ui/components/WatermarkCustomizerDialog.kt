@@ -8,6 +8,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -54,6 +55,8 @@ fun WatermarkCustomizerDialog(
     var fontSizeSp by remember { mutableFloatStateOf(current.fontSizeSp) }
     var isTiledPattern by remember { mutableStateOf(current.isTiledPattern) }
     var applyToAllPages by remember { mutableStateOf(current.applyToAllPages) }
+    var pageRangeSpec by remember { mutableStateOf(current.pageRangeSpec) }
+    var positionPreset by remember { mutableStateOf(current.positionPreset) }
     var imagePath by remember { mutableStateOf(current.imagePath) }
     var imageScale by remember { mutableFloatStateOf(current.imageScale) }
     var watermarkMode by remember {
@@ -180,11 +183,21 @@ fun WatermarkCustomizerDialog(
                         .fillMaxWidth()
                         .height(132.dp)
                 ) {
+                    val previewAlign = when {
+                        isTiledPattern -> Alignment.Center
+                        positionPreset == "TOP_LEFT" -> Alignment.TopStart
+                        positionPreset == "TOP_CENTER" -> Alignment.TopCenter
+                        positionPreset == "TOP_RIGHT" -> Alignment.TopEnd
+                        positionPreset == "BOTTOM_LEFT" -> Alignment.BottomStart
+                        positionPreset == "BOTTOM_CENTER" -> Alignment.BottomCenter
+                        positionPreset == "BOTTOM_RIGHT" -> Alignment.BottomEnd
+                        else -> Alignment.Center
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(12.dp),
-                        contentAlignment = Alignment.Center
+                        contentAlignment = previewAlign
                     ) {
                         Column(
                             modifier = Modifier.fillMaxSize(),
@@ -418,6 +431,61 @@ fun WatermarkCustomizerDialog(
                     )
                 }
 
+                // Font Size Slider
+                if (watermarkMode != 1) {
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Font Size", style = MaterialTheme.typography.labelSmall, color = AcrobatTextSecondary)
+                            Text("${fontSizeSp.toInt()} sp", style = MaterialTheme.typography.labelSmall, color = CrimsonAccent, fontWeight = FontWeight.Bold)
+                        }
+                        Slider(
+                            value = fontSizeSp,
+                            onValueChange = { fontSizeSp = it },
+                            valueRange = 14f..72f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = CrimsonPrimary,
+                                activeTrackColor = CrimsonPrimary,
+                                inactiveTrackColor = AcrobatDarkBorder
+                            )
+                        )
+                    }
+                }
+
+                // Placement Position Presets (when not tiled)
+                if (!isTiledPattern) {
+                    Column {
+                        Text("Position", style = MaterialTheme.typography.labelSmall, color = AcrobatTextSecondary)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val positions = listOf(
+                            "CENTER" to "Center",
+                            "TOP_LEFT" to "Top L",
+                            "TOP_CENTER" to "Top C",
+                            "TOP_RIGHT" to "Top R",
+                            "BOTTOM_LEFT" to "Bot L",
+                            "BOTTOM_CENTER" to "Bot C",
+                            "BOTTOM_RIGHT" to "Bot R"
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            positions.forEach { (key, label) ->
+                                FilterChip(
+                                    selected = positionPreset == key,
+                                    onClick = { positionPreset = key },
+                                    label = { Text(label, fontSize = 11.sp) },
+                                    modifier = Modifier.testTag("watermark_pos_${key.lowercase()}")
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Tiling & Page Scope Switches
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -448,6 +516,27 @@ fun WatermarkCustomizerDialog(
                         checked = applyToAllPages,
                         onCheckedChange = { applyToAllPages = it },
                         colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = CrimsonPrimary)
+                    )
+                }
+
+                if (applyToAllPages) {
+                    OutlinedTextField(
+                        value = pageRangeSpec,
+                        onValueChange = { pageRangeSpec = it },
+                        label = { Text("Custom Page Range (optional)") },
+                        placeholder = { Text("e.g. 1-3, 5, 8-end (blank = all)") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = AcrobatTextPrimary,
+                            unfocusedTextColor = AcrobatTextPrimary,
+                            focusedBorderColor = CrimsonPrimary,
+                            unfocusedBorderColor = AcrobatDarkBorder,
+                            focusedLabelColor = CrimsonAccent,
+                            unfocusedLabelColor = AcrobatTextSecondary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("watermark_page_range_input")
                     )
                 }
 
@@ -487,7 +576,9 @@ fun WatermarkCustomizerDialog(
                                         isTiledPattern = isTiledPattern,
                                         applyToAllPages = applyToAllPages,
                                         imagePath = if (watermarkMode == 0) null else imagePath,
-                                        imageScale = imageScale
+                                        imageScale = imageScale,
+                                        pageRangeSpec = if (applyToAllPages) pageRangeSpec.trim() else "1",
+                                        positionPreset = positionPreset
                                     )
                                 )
                             }

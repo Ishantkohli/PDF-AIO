@@ -31,7 +31,7 @@ The App queries GitHub's public Releases REST API on app startup, every 8 hours 
 
 When you fill out the in-app **Feedback Form** and tap **Submit Feedback to Developer**:
 
-- Your entered form text (name, problem report, update suggestion, app suggestion, and app version) is sent over HTTPS POST to **ShipMyForm** (`https://shipmyform.com/to/ishantkohlikohli@gmail.com`).
+- Your entered form text (name, problem report, update suggestion, app suggestion, and app version) is sent over HTTPS POST to **ShipMyForm** (`https://shipmyform.com/to/ishantkohlikohli@gmail.com`), with automatic **FormSubmit** (`https://formsubmit.co/ajax/ishantkohlikohli@gmail.com`) fallback for delivery to `ishantkohlikohli@gmail.com`.
 - Every entry is also saved locally on device (`user_feedback_records`) so offline or failed sends never lose your draft and can be retried, exported via your email app, edited, or deleted.
 
 ## 4. User-Initiated External Links, UPI Intents & Choosers

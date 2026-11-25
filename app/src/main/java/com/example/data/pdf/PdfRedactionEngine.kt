@@ -36,6 +36,40 @@ import java.io.File
  */
 object PdfRedactionEngine {
 
+    enum class SensitivePatternPreset(val label: String, val patternDescription: String) {
+        CUSTOM_TEXT("Text", "Case-insensitive text match"),
+        REGEX("Regex", "Custom regular expression"),
+        EMAIL("Emails", "Email addresses"),
+        PHONE("Phones", "Phone numbers"),
+        SSN_TAX_ID("SSN / Tax ID", "XXX-XX-XXXX & tax IDs"),
+        CARD_NUMBER("Cards", "13-19 digit payment cards")
+    }
+
+    data class NormalizedBox(
+        val left: Float,
+        val top: Float,
+        val width: Float,
+        val height: Float
+    )
+
+    data class SearchRedactMatch(
+        val id: String,
+        val pageIndex: Int,
+        val matchedText: String,
+        val snippet: String,
+        val boxes: List<NormalizedBox>
+    )
+
+    data class RedactionAuditSummary(
+        val totalBoxes: Int,
+        val affectedPages: List<Int>,
+        val matchedSnippets: List<String>,
+        val presentInfoKeys: List<String>,
+        val hasXmpPacket: Boolean,
+        val acroFormFieldCount: Int,
+        val embeddedAnnotationCount: Int
+    )
+
     data class RedactionResult(
         val success: Boolean,
         val verifiedUnrecoverable: Boolean,
@@ -46,6 +80,164 @@ object PdfRedactionEngine {
         val metadataScrubbed: Boolean = false,
         val errorMessage: String? = null
     )
+
+    suspend fun findRedactionMatches(
+        context: Context,
+        pdfFile: File,
+        query: String,
+        preset: SensitivePatternPreset = SensitivePatternPreset.CUSTOM_TEXT,
+        pageIndexFilter: Int? = null
+    ): Result<List<SearchRedactMatch>> = withContext(Dispatchers.IO) {
+        if (!pdfFile.exists() || pdfFile.length() == 0L) {
+            return@withContext Result.failure(IllegalStateException("Source PDF file does not exist."))
+        }
+
+        val regex = try {
+            when (preset) {
+                SensitivePatternPreset.CUSTOM_TEXT -> {
+                    val trimmed = query.trim()
+                    if (trimmed.isEmpty()) {
+                        return@withContext Result.failure(IllegalArgumentException("Enter text to search."))
+                    }
+                    Regex(Regex.escape(trimmed), RegexOption.IGNORE_CASE)
+                }
+                SensitivePatternPreset.REGEX -> {
+                    val trimmed = query.trim()
+                    if (trimmed.isEmpty()) {
+                        return@withContext Result.failure(IllegalArgumentException("Enter a regular expression pattern."))
+                    }
+                    Regex(trimmed)
+                }
+                SensitivePatternPreset.EMAIL -> Regex("[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}")
+                SensitivePatternPreset.PHONE -> Regex("(?:\\+?\\d{1,3}[\\s.\\-]?)?(?:\\(\\d{2,4}\\)|\\d{2,4})[\\s.\\-]?\\d{3,4}[\\s.\\-]?\\d{3,4}")
+                SensitivePatternPreset.SSN_TAX_ID -> Regex("\\b\\d{3}[\\s\\-]\\d{2}[\\s\\-]\\d{4}\\b")
+                SensitivePatternPreset.CARD_NUMBER -> Regex("\\b(?:\\d[\\s\\-]?){13,19}\\b")
+            }
+        } catch (e: Exception) {
+            return@withContext Result.failure(IllegalArgumentException("Invalid search pattern: ${e.localizedMessage}"))
+        }
+
+        PdfBoxInitializer.ensureInitialized(context)
+        return@withContext try {
+            val totalPages = PDDocument.load(pdfFile).use { doc ->
+                if (doc.isEncrypted) {
+                    return@withContext Result.failure(IllegalStateException("Decrypt PDF before scanning for redaction."))
+                }
+                doc.numberOfPages
+            }
+            val targetPages = if (pageIndexFilter != null && pageIndexFilter in 0 until totalPages) {
+                listOf(pageIndexFilter)
+            } else {
+                (0 until totalPages).toList()
+            }
+
+            val matches = mutableListOf<SearchRedactMatch>()
+            for (pageIdx in targetPages) {
+                val layout = PdfTextLayoutEngine.extractPageLayout(context, pdfFile, pageIdx)
+                if (!layout.isSelectable || layout.fullText.isBlank()) continue
+                val text = layout.fullText
+                val found = regex.findAll(text).take(60)
+                for ((matchIdx, res) in found.withIndex()) {
+                    if (res.range.isEmpty()) continue
+                    val rawBoxes = PdfTextLayoutEngine.getSelectionHighlightRects(layout, res.range)
+                    val boxes = rawBoxes.mapNotNull { rect ->
+                        val w = (rect.right - rect.left).coerceAtLeast(0.008f)
+                        val h = (rect.bottom - rect.top).coerceAtLeast(0.012f)
+                        if (w <= 0f || h <= 0f) null
+                        else NormalizedBox(
+                            left = rect.left.coerceIn(0f, 0.99f),
+                            top = rect.top.coerceIn(0f, 0.99f),
+                            width = w.coerceIn(0.008f, 1f - rect.left.coerceIn(0f, 0.99f)),
+                            height = h.coerceIn(0.012f, 1f - rect.top.coerceIn(0f, 0.99f))
+                        )
+                    }
+                    if (boxes.isEmpty()) continue
+                    val snippetStart = (res.range.first - 18).coerceAtLeast(0)
+                    val snippetEnd = (res.range.last + 19).coerceAtMost(text.length)
+                    val snippet = text.substring(snippetStart, snippetEnd)
+                        .replace('\n', ' ')
+                        .trim()
+                    matches.add(
+                        SearchRedactMatch(
+                            id = "m_${pageIdx}_${res.range.first}_$matchIdx",
+                            pageIndex = pageIdx,
+                            matchedText = res.value,
+                            snippet = snippet,
+                            boxes = boxes
+                        )
+                    )
+                }
+            }
+            Result.success(matches)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun auditPendingRedactions(
+        context: Context,
+        pdfFile: File,
+        annotations: List<AnnotationEntity>
+    ): RedactionAuditSummary = withContext(Dispatchers.IO) {
+        val redactBoxes = annotations.filter { it.type == "REDACT" }
+        val pages = redactBoxes.map { it.pageIndex }.distinct().sorted()
+        val snippets = mutableListOf<String>()
+        val presentKeys = mutableListOf<String>()
+        var hasXmp = false
+        var acroFormCount = 0
+        var embeddedAnnCount = 0
+
+        if (pdfFile.exists() && pdfFile.length() > 0L) {
+            PdfBoxInitializer.ensureInitialized(context)
+            runCatching {
+                PDDocument.load(pdfFile).use { doc ->
+                    val info = doc.documentInformation
+                    if (!info.title.isNullOrBlank()) presentKeys.add("Title")
+                    if (!info.author.isNullOrBlank()) presentKeys.add("Author")
+                    if (!info.subject.isNullOrBlank()) presentKeys.add("Subject")
+                    if (!info.keywords.isNullOrBlank()) presentKeys.add("Keywords")
+                    if (!info.creator.isNullOrBlank()) presentKeys.add("Creator")
+                    if (!info.producer.isNullOrBlank()) presentKeys.add("Producer")
+                    if (info.creationDate != null) presentKeys.add("CreationDate")
+                    if (info.modificationDate != null) presentKeys.add("ModDate")
+                    hasXmp = doc.documentCatalog.metadata != null
+                    acroFormCount = doc.documentCatalog.acroForm?.fields?.size ?: 0
+                    embeddedAnnCount = (0 until doc.numberOfPages).sumOf { idx ->
+                        runCatching { doc.getPage(idx).annotations.size }.getOrDefault(0)
+                    }
+                }
+            }
+            val byPage = redactBoxes.groupBy { it.pageIndex }
+            for ((pageIdx, pageBoxes) in byPage) {
+                val layout = PdfTextLayoutEngine.extractPageLayout(context, pdfFile, pageIdx)
+                if (!layout.isSelectable) continue
+                for (box in pageBoxes) {
+                    val left = box.posX
+                    val top = box.posY
+                    val right = box.posX + (if (box.width > 0f) box.width else 0.25f)
+                    val bottom = box.posY + (if (box.height > 0f) box.height else 0.04f)
+                    val inside = layout.glyphs.filter { g ->
+                        !g.ch.isWhitespace() &&
+                            g.right >= left && g.left <= right &&
+                            g.bottom >= top && g.top <= bottom
+                    }.joinToString("") { it.ch.toString() }.trim()
+                    if (inside.length >= 2 && snippets.size < 10) {
+                        snippets.add("P${pageIdx + 1}: $inside")
+                    }
+                }
+            }
+        }
+
+        RedactionAuditSummary(
+            totalBoxes = redactBoxes.size,
+            affectedPages = pages,
+            matchedSnippets = snippets,
+            presentInfoKeys = presentKeys,
+            hasXmpPacket = hasXmp,
+            acroFormFieldCount = acroFormCount,
+            embeddedAnnotationCount = embeddedAnnCount
+        )
+    }
 
     suspend fun applyPermanentRedaction(
         context: Context,

@@ -30,8 +30,8 @@ val AdfBorderGlow = Color(0xFF334155)
 
 // Typography & Content Hierarchy
 val AdfTextPrimary = Color(0xFFF8FAFC)
-val AdfTextSecondary = Color(0xFF94A3B8)
-val AdfTextMuted = Color(0xFF64748B)
+val AdfTextSecondary = Color(0xFFCBD5E1)
+val AdfTextMuted = Color(0xFF94A3B8)
 
 // Compatibility Tokens
 val CrimsonPrimary = AdfCoral

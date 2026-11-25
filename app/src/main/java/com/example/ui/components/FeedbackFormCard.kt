@@ -1,8 +1,11 @@
 package com.example.ui.components
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -12,6 +15,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Delete
@@ -21,8 +25,8 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Feedback
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -70,6 +74,7 @@ fun FeedbackFormCard(
     var submitState by remember { mutableStateOf<FeedbackSubmitState>(FeedbackSubmitState.Idle) }
     var savedDrafts by remember { mutableStateOf<List<FeedbackDraft>>(emptyList()) }
     var showDrafts by remember { mutableStateOf(false) }
+    var showOfflinePopup by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         savedDrafts = FeedbackDispatcher.loadDrafts(context)
@@ -85,12 +90,32 @@ fun FeedbackFormCard(
             return
         }
         validationError = null
-        submitState = FeedbackSubmitState.Submitting
+
         val currentName = name
         val currentProblems = problemsFaced
         val currentUpdate = updateSuggestion
         val currentApp = appSuggestion
         val draftId = activeDraftId
+
+        if (!FeedbackDispatcher.isNetworkAvailable(context)) {
+            coroutineScope.launch {
+                val saved = FeedbackDispatcher.saveDraft(
+                    context = context,
+                    name = currentName,
+                    problemsFaced = currentProblems,
+                    updateSuggestion = currentUpdate,
+                    appSuggestion = currentApp,
+                    existingDraftId = draftId,
+                    deliveryStatus = FeedbackDraft.STATUS_LOCAL_DRAFT
+                )
+                saved.getOrNull()?.let { activeDraftId = it.id }
+                savedDrafts = FeedbackDispatcher.loadDrafts(context)
+            }
+            showOfflinePopup = true
+            return
+        }
+
+        submitState = FeedbackSubmitState.Submitting
 
         coroutineScope.launch {
             val result = FeedbackDispatcher.dispatchFeedbackWithResult(
@@ -103,15 +128,87 @@ fun FeedbackFormCard(
             )
             savedDrafts = FeedbackDispatcher.loadDrafts(context)
             activeDraftId = result.draft?.id
-            submitState = if (result.remoteDelivered) {
-                FeedbackSubmitState.DeliveredRemote(result.draft)
-            } else {
-                FeedbackSubmitState.SavedOfflineFailed(
-                    draft = result.draft,
-                    reason = result.errorMessage ?: "Could not reach the feedback server."
-                )
+            when {
+                result.remoteDelivered -> {
+                    submitState = FeedbackSubmitState.DeliveredRemote(result.draft)
+                }
+                result.isOffline -> {
+                    submitState = FeedbackSubmitState.Idle
+                    showOfflinePopup = true
+                }
+                else -> {
+                    submitState = FeedbackSubmitState.SavedOfflineFailed(
+                        draft = result.draft,
+                        reason = result.errorMessage ?: "Could not reach the feedback server."
+                    )
+                }
             }
         }
+    }
+
+    if (showOfflinePopup) {
+        AlertDialog(
+            onDismissRequest = { showOfflinePopup = false },
+            containerColor = if (isLiquidTheme) GlassSurfaceDark else AdfObsidianSurface,
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.WifiOff,
+                    contentDescription = "Wi-Fi or internet offline",
+                    tint = AdfAmber,
+                    modifier = Modifier.size(32.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = "Wi-Fi or Internet Offline",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.testTag("feedback_offline_title")
+                )
+            },
+            text = {
+                Text(
+                    text = "Your Wi-Fi or net is offline. Please enable Wi-Fi or mobile internet to send feedback.",
+                    color = AdfTextSecondary,
+                    lineHeight = 20.sp,
+                    modifier = Modifier.testTag("feedback_offline_message")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showOfflinePopup = false
+                        openConnectivitySettingsSafely(context)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AdfElectricCyan),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("feedback_offline_settings_button")
+                ) {
+                    Text(
+                        text = "Enable Wi-Fi / Net",
+                        color = AdfMidnightBackground,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showOfflinePopup = false },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("feedback_offline_dismiss_button")
+                ) {
+                    Text(
+                        text = "OK",
+                        color = AdfElectricCyan,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            modifier = Modifier.testTag("feedback_offline_dialog")
+        )
     }
 
     Surface(
@@ -499,7 +596,7 @@ fun FeedbackFormCard(
                                         fontSize = 13.sp
                                     )
                                 } else {
-                                    Icon(imageVector = Icons.Default.Send, contentDescription = null, tint = AdfMidnightBackground, modifier = Modifier.size(18.dp))
+                                    Icon(imageVector = Icons.AutoMirrored.Filled.Send, contentDescription = null, tint = AdfMidnightBackground, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
                                         text = "Submit Feedback to Developer",
@@ -681,6 +778,33 @@ private fun SavedDraftRow(
             }
         }
     }
+}
+
+private fun openConnectivitySettingsSafely(context: Context) {
+    val candidates = buildList {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            add(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY))
+        }
+        add(Intent(Settings.ACTION_WIFI_SETTINGS))
+        add(Intent(Settings.ACTION_WIRELESS_SETTINGS))
+        add(Intent(Settings.ACTION_SETTINGS))
+    }
+    for (intent in candidates) {
+        try {
+            if (context !is Activity) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {
+            // Try next fallback settings screen
+        }
+    }
+    Toast.makeText(
+        context,
+        "Please enable Wi-Fi or mobile internet from system settings.",
+        Toast.LENGTH_LONG
+    ).show()
 }
 
 private fun launchIntentSafely(context: Context, intent: Intent, chooserTitle: String) {

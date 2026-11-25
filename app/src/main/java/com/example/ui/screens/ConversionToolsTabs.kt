@@ -43,9 +43,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.data.local.DocumentEntity
 import com.example.data.pdf.DocumentConverterEngine
+import com.example.ui.ConversionQualityMode
 import com.example.ui.PdfViewModel
 import com.example.ui.components.WatermarkCustomizerDialog
 import com.example.ui.theme.*
@@ -63,9 +65,24 @@ fun PdfToImagesTab(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    val qualityModes by viewModel.conversionQualityModes.collectAsStateWithLifecycle()
+    val hubQualityMode = qualityModes[1] ?: ConversionQualityMode.HIGH_QUALITY
+    var lastSyncedHubMode by remember { mutableStateOf(hubQualityMode) }
     var selectedDoc by remember { mutableStateOf(documents.firstOrNull()) }
-    var outputFormat by remember { mutableStateOf("PNG") } // PNG or JPG
-    var dpiScale by remember { mutableIntStateOf(2) } // 1x, 2x (HD), 3x (Ultra HD)
+    var outputFormat by remember { mutableStateOf(if (hubQualityMode == ConversionQualityMode.FAST) "JPG" else "PNG") } // PNG or JPG
+    var dpiScale by remember { mutableIntStateOf(if (hubQualityMode == ConversionQualityMode.FAST) 1 else 3) } // 1x, 2x (HD), 3x (Ultra HD)
+    LaunchedEffect(hubQualityMode) {
+        if (hubQualityMode != lastSyncedHubMode) {
+            lastSyncedHubMode = hubQualityMode
+            if (hubQualityMode == ConversionQualityMode.FAST) {
+                outputFormat = "JPG"
+                dpiScale = 1
+            } else {
+                outputFormat = "PNG"
+                dpiScale = 3
+            }
+        }
+    }
     var isConverting by remember { mutableStateOf(false) }
     var convertedImages by remember { mutableStateOf<List<File>>(emptyList()) }
     var zipFileForShare by remember { mutableStateOf<File?>(null) }
@@ -238,7 +255,11 @@ fun PdfToImagesTab(
                                 convertedImages = files
                                 coroutineScope.launch {
                                     if (files.isNotEmpty()) {
-                                        val zip = File(context.cacheDir, "${doc.title}_images.zip")
+                                        val safeZipBase = com.example.data.local.StorageRenameCoordinator.sanitizeForStorageFileName(
+                                            doc.title,
+                                            fallback = "document"
+                                        )
+                                        val zip = File(context.cacheDir, "${safeZipBase}_images.zip")
                                         DocumentConverterEngine.createZipFromFiles(files, zip)
                                         zipFileForShare = zip
                                     }
@@ -293,15 +314,19 @@ fun PdfToImagesTab(
                             zipFileForShare?.let { zip ->
                                 FilledTonalButton(
                                     onClick = {
-                                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", zip)
-                                        val intent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "application/zip"
-                                            putExtra(Intent.EXTRA_STREAM, uri)
-                                            putExtra(Intent.EXTRA_SUBJECT, zip.name)
-                                            clipData = ClipData.newUri(context.contentResolver, zip.name, uri)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        try {
+                                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", zip)
+                                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/zip"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                putExtra(Intent.EXTRA_SUBJECT, zip.name)
+                                                clipData = ClipData.newUri(context.contentResolver, zip.name, uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "Share Images ZIP"))
+                                        } catch (e: Exception) {
+                                            android.widget.Toast.makeText(context, "Unable to share ZIP file", android.widget.Toast.LENGTH_SHORT).show()
                                         }
-                                        context.startActivity(Intent.createChooser(intent, "Share Images ZIP"))
                                     },
                                     colors = ButtonDefaults.filledTonalButtonColors(
                                         containerColor = CrimsonPrimary.copy(alpha = 0.2f),
@@ -325,12 +350,16 @@ fun PdfToImagesTab(
                                         .width(110.dp)
                                         .height(150.dp)
                                         .clickable {
-                                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", imgFile)
-                                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                                setDataAndType(uri, "image/*")
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            try {
+                                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", imgFile)
+                                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                                    setDataAndType(uri, "image/*")
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                context.startActivity(Intent.createChooser(intent, "Open Image"))
+                                            } catch (e: Exception) {
+                                                android.widget.Toast.makeText(context, "No compatible image viewer found", android.widget.Toast.LENGTH_SHORT).show()
                                             }
-                                            context.startActivity(Intent.createChooser(intent, "Open Image"))
                                         }
                                 ) {
                                     Box(modifier = Modifier.fillMaxSize()) {
@@ -582,7 +611,7 @@ fun PdfToWordTab(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
                             Text("PDF to Word (.docx) Converter", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = AcrobatTextPrimary)
-                            Text("Extracts document content into Microsoft Word format", style = MaterialTheme.typography.bodySmall, color = AcrobatTextSecondary)
+                            Text("Layout-aware Word export + offline OCR (English, Hindi & CJK scans; scanned Urdu stays embedded image)", style = MaterialTheme.typography.bodySmall, color = AcrobatTextSecondary)
                         }
                     }
 
@@ -681,15 +710,19 @@ fun PdfToWordTab(
 
                                 Button(
                                     onClick = {
-                                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", wordFile)
-                                        val intent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                                            putExtra(Intent.EXTRA_STREAM, uri)
-                                            putExtra(Intent.EXTRA_SUBJECT, wordFile.name)
-                                            clipData = ClipData.newUri(context.contentResolver, wordFile.name, uri)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        try {
+                                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", wordFile)
+                                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                putExtra(Intent.EXTRA_SUBJECT, wordFile.name)
+                                                clipData = ClipData.newUri(context.contentResolver, wordFile.name, uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "Share Word Document"))
+                                        } catch (e: Exception) {
+                                            android.widget.Toast.makeText(context, "Unable to share Word document", android.widget.Toast.LENGTH_SHORT).show()
                                         }
-                                        context.startActivity(Intent.createChooser(intent, "Share Word Document"))
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
@@ -725,6 +758,9 @@ fun WatermarkStudioTab(
     var fontSizeSp by remember { mutableFloatStateOf(38f) }
     var isTiledPattern by remember { mutableStateOf(false) }
     var applyToAllPages by remember { mutableStateOf(true) }
+    var pageRangeSpec by remember { mutableStateOf("") }
+    var positionPreset by remember { mutableStateOf("CENTER") }
+    var overwriteOriginal by remember { mutableStateOf(false) }
     var isProcessing by remember { mutableStateOf(false) }
 
     val presets = listOf("CONFIDENTIAL", "DRAFT", "COPY", "APPROVED", "SAMPLE", "DO NOT COPY")
@@ -904,20 +940,27 @@ fun WatermarkStudioTab(
                         colors.forEach { (cHex, _) ->
                             Box(
                                 modifier = Modifier
-                                    .size(34.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
-                                    .background(Color(cHex))
-                                    .border(
-                                        width = if (colorHex == cHex) 3.dp else 1.dp,
-                                        color = if (colorHex == cHex) Color.White else Color.Transparent,
-                                        shape = CircleShape
-                                    )
-                                    .clickable { colorHex = cHex }
-                            )
+                                    .clickable { colorHex = cHex },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(cHex))
+                                        .border(
+                                            width = if (colorHex == cHex) 3.dp else 1.dp,
+                                            color = if (colorHex == cHex) Color.White else Color.Transparent,
+                                            shape = CircleShape
+                                        )
+                                )
+                            }
                         }
                     }
 
-                    // Sliders
+                    // Sliders: Opacity, Angle & Font Size
                     Column {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("Opacity: ${(opacity * 100).toInt()}%", color = AcrobatTextSecondary, style = MaterialTheme.typography.labelSmall)
@@ -929,7 +972,61 @@ fun WatermarkStudioTab(
                             valueRange = 0.10f..0.80f,
                             colors = SliderDefaults.colors(thumbColor = CrimsonPrimary, activeTrackColor = CrimsonPrimary)
                         )
+                        Slider(
+                            value = rotationAngle,
+                            onValueChange = { rotationAngle = it },
+                            valueRange = -90f..90f,
+                            colors = SliderDefaults.colors(thumbColor = CrimsonPrimary, activeTrackColor = CrimsonPrimary)
+                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Font Size", color = AcrobatTextSecondary, style = MaterialTheme.typography.labelSmall)
+                            Text("${fontSizeSp.toInt()} sp", color = CrimsonAccent, style = MaterialTheme.typography.labelSmall)
+                        }
+                        Slider(
+                            value = fontSizeSp,
+                            onValueChange = { fontSizeSp = it },
+                            valueRange = 14f..72f,
+                            colors = SliderDefaults.colors(thumbColor = CrimsonPrimary, activeTrackColor = CrimsonPrimary)
+                        )
                     }
+
+                    if (!isTiledPattern) {
+                        val positions = listOf(
+                            "CENTER" to "Center",
+                            "TOP_LEFT" to "Top L",
+                            "TOP_CENTER" to "Top C",
+                            "TOP_RIGHT" to "Top R",
+                            "BOTTOM_LEFT" to "Bot L",
+                            "BOTTOM_CENTER" to "Bot C",
+                            "BOTTOM_RIGHT" to "Bot R"
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(positions) { (key, label) ->
+                                FilterChip(
+                                    selected = positionPreset == key,
+                                    onClick = { positionPreset = key },
+                                    label = { Text(label, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = pageRangeSpec,
+                        onValueChange = { pageRangeSpec = it },
+                        label = { Text("Page Range (optional, blank = all)") },
+                        placeholder = { Text("e.g. 1-3, 5, 7-end") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = AcrobatTextPrimary,
+                            unfocusedTextColor = AcrobatTextPrimary,
+                            focusedBorderColor = CrimsonPrimary,
+                            unfocusedBorderColor = AcrobatDarkBorder,
+                            focusedLabelColor = CrimsonAccent,
+                            unfocusedLabelColor = AcrobatTextSecondary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
                     // Repeated Grid Switch
                     Row(
@@ -945,6 +1042,19 @@ fun WatermarkStudioTab(
                         )
                     }
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Overwrite Original PDF In-Place", color = AcrobatTextPrimary, style = MaterialTheme.typography.bodySmall)
+                        Switch(
+                            checked = overwriteOriginal,
+                            onCheckedChange = { overwriteOriginal = it },
+                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = Color(0xFFF59E0B))
+                        )
+                    }
+
                     // Apply Button
                     Button(
                         onClick = {
@@ -957,9 +1067,15 @@ fun WatermarkStudioTab(
                                 rotationAngle = rotationAngle,
                                 fontSizeSp = fontSizeSp,
                                 isTiledPattern = isTiledPattern,
-                                applyToAllPages = applyToAllPages
+                                applyToAllPages = applyToAllPages,
+                                pageRangeSpec = pageRangeSpec.trim(),
+                                positionPreset = positionPreset
                             )
-                            viewModel.stampWatermarkOnDocument(doc, options) {
+                            viewModel.stampWatermarkOnDocument(
+                                doc = doc,
+                                options = options,
+                                overwriteOriginal = overwriteOriginal
+                            ) {
                                 isProcessing = false
                             }
                         },
@@ -1032,7 +1148,7 @@ fun PdfToTxtTab(
                                 .background(Color(0xFF8B5CF6).copy(alpha = 0.2f)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Default.TextSnippet, contentDescription = null, tint = Color(0xFF8B5CF6))
+                            Icon(Icons.AutoMirrored.Filled.Article, contentDescription = null, tint = Color(0xFF8B5CF6))
                         }
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
@@ -1103,7 +1219,7 @@ fun PdfToTxtTab(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Extracting Text...")
                         } else {
-                            Icon(Icons.Default.TextSnippet, contentDescription = null)
+                            Icon(Icons.AutoMirrored.Filled.Article, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Convert to TXT (.txt)")
                         }
@@ -1145,15 +1261,19 @@ fun PdfToTxtTab(
                                     }
                                     Button(
                                         onClick = {
-                                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", txtFile)
-                                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                                type = "text/plain"
-                                                putExtra(Intent.EXTRA_STREAM, uri)
-                                                putExtra(Intent.EXTRA_SUBJECT, txtFile.name)
-                                                clipData = ClipData.newUri(context.contentResolver, txtFile.name, uri)
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            try {
+                                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", txtFile)
+                                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    putExtra(Intent.EXTRA_SUBJECT, txtFile.name)
+                                                    clipData = ClipData.newUri(context.contentResolver, txtFile.name, uri)
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                context.startActivity(Intent.createChooser(intent, "Share TXT File"))
+                                            } catch (e: Exception) {
+                                                android.widget.Toast.makeText(context, "Unable to share TXT file", android.widget.Toast.LENGTH_SHORT).show()
                                             }
-                                            context.startActivity(Intent.createChooser(intent, "Share TXT File"))
                                         },
                                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
                                         modifier = Modifier.weight(1f)
@@ -1267,7 +1387,7 @@ fun TxtToPdfTab(viewModel: PdfViewModel) {
                                     modifier = Modifier.weight(1f),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.Default.TextSnippet, contentDescription = null, tint = Color(0xFF8B5CF6), modifier = Modifier.size(24.dp))
+                                    Icon(Icons.AutoMirrored.Filled.Article, contentDescription = null, tint = Color(0xFF8B5CF6), modifier = Modifier.size(24.dp))
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Column {
                                         Text(selectedTxtName, color = AcrobatTextPrimary, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)

@@ -11,6 +11,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -443,7 +444,7 @@ fun ShareOptionsBottomSheet(
             )
 
             ShareOptionCard(
-                icon = Icons.Default.Article,
+                icon = Icons.AutoMirrored.Filled.Article,
                 accentColor = Color(0xFF10B981),
                 title = "3. Share as DOCX",
                 subtitle = "Exports \"${doc.title}.docx\" with editable paragraphs. Complex multi-column layouts may simplify.",

@@ -2,6 +2,19 @@ package com.example
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -12,7 +25,9 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.FeedbackDispatcher
 import com.example.data.FeedbackDraft
@@ -20,6 +35,7 @@ import com.example.data.legal.LegalConsentManager
 import com.example.data.legal.LegalPoliciesRepository
 import com.example.ui.AppScreen
 import com.example.ui.PdfViewModel
+import com.example.ui.components.FeedbackFormCard
 import com.example.ui.screens.LegalConsentGateScreen
 import com.example.ui.screens.LegalPrivacyCenterScreen
 import com.example.ui.theme.AcrobatTheme
@@ -36,7 +52,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetworkCapabilities
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -96,14 +114,15 @@ class LegalAndFeedbackTest {
         assertFalse(emptyRes.savedLocally)
         assertNull(emptyRes.draft)
 
-        // 2. Simulated HTTP failure / offline MUST NOT report remoteDelivered = true, and MUST save local draft
+        // 2. Simulated HTTP failure MUST NOT report remoteDelivered = true, and MUST save local draft
         val failRes = FeedbackDispatcher.dispatchFeedbackWithResult(
             context = context,
             name = "Ishant Tester",
             problemsFaced = "Sample issue in viewer",
             updateSuggestion = "Add keyboard shortcuts",
             appSuggestion = "Great dark glass theme",
-            httpPoster = { _, _ -> 503 to "Service unavailable (offline)" }
+            httpPoster = { _, _ -> 503 to "Service unavailable" },
+            networkChecker = { true }
         )
         assertFalse(failRes.remoteDelivered)
         assertTrue(failRes.savedLocally)
@@ -122,7 +141,8 @@ class LegalAndFeedbackTest {
             updateSuggestion = "Add keyboard shortcuts",
             appSuggestion = "Great dark glass theme",
             existingDraftId = failRes.draft!!.id,
-            httpPoster = { _, _ -> 200 to null }
+            httpPoster = { _, _ -> 200 to null },
+            networkChecker = { true }
         )
         assertTrue(okRes.remoteDelivered)
         assertEquals(FeedbackDraft.STATUS_SENT, okRes.draft!!.deliveryStatus)
@@ -159,11 +179,12 @@ class LegalAndFeedbackTest {
         val perms = pkgInfo.requestedPermissions?.toSet() ?: emptySet()
         assertTrue(perms.contains(android.Manifest.permission.CAMERA))
         assertTrue(perms.contains(android.Manifest.permission.INTERNET))
+        assertTrue(perms.contains(android.Manifest.permission.ACCESS_NETWORK_STATE))
         assertTrue(perms.contains(android.Manifest.permission.POST_NOTIFICATIONS))
         assertTrue(perms.contains(android.Manifest.permission.REQUEST_INSTALL_PACKAGES))
         assertTrue(perms.contains(android.Manifest.permission.MANAGE_EXTERNAL_STORAGE))
         assertTrue(perms.contains(android.Manifest.permission.RECEIVE_BOOT_COMPLETED))
-        assertTrue(perms.contains(android.Manifest.permission.SCHEDULE_EXACT_ALARM))
+        assertFalse(perms.contains(android.Manifest.permission.SCHEDULE_EXACT_ALARM))
 
         val receiverNames = pkgInfo.receivers?.map { it.name } ?: emptyList()
         assertTrue(receiverNames.contains(UpdateCheckAlarmReceiver::class.java.name))
@@ -213,23 +234,22 @@ class LegalAndFeedbackTest {
     }
 
     @Test
-    fun `buildConfig and runtime classpath exclude Gemini API keys and AI or Firebase SDKs`() {
+    fun `buildConfig and runtime classpath exclude Gemini API keys and AI SDKs`() {
         val buildConfigFields = BuildConfig::class.java.declaredFields.map { it.name }
-        assertFalse(buildConfigFields.any { it.contains("GEMINI", ignoreCase = true) || it.contains("FIREBASE", ignoreCase = true) })
+        assertFalse(buildConfigFields.any { it.contains("GEMINI", ignoreCase = true) })
 
-        val forbiddenClasses = listOf(
-            "com.google.firebase.Firebase",
+        val forbiddenAiClasses = listOf(
             "com.google.firebase.ai.FirebaseAI",
             "com.google.ai.client.generativeai.GenerativeModel"
         )
-        forbiddenClasses.forEach { fqcn ->
+        forbiddenAiClasses.forEach { fqcn ->
             val exists = try {
                 Class.forName(fqcn)
                 true
             } catch (_: ClassNotFoundException) {
                 false
             }
-            assertFalse("Unexpected AI/Firebase class on classpath: $fqcn", exists)
+            assertFalse("Unexpected AI SDK class on classpath: $fqcn", exists)
         }
     }
 
@@ -303,5 +323,164 @@ class LegalAndFeedbackTest {
         composeRule.onNodeWithTag("legal_consent_accept_button").assertIsEnabled()
         composeRule.onNodeWithTag("legal_consent_accept_button").performClick()
         assertEquals(1, acceptedCount)
+    }
+
+    @Test
+    fun `feedback dispatcher falls back to FormSubmit when primary endpoint returns 403 and detects offline state`() = runBlocking {
+        // Offline check short-circuits without calling HTTP poster
+        var posterCalls = 0
+        val offlineRes = FeedbackDispatcher.dispatchFeedbackWithResult(
+            context = context,
+            name = "Offline User",
+            problemsFaced = "Cannot reach server while airplane mode is on",
+            updateSuggestion = "",
+            appSuggestion = "",
+            networkChecker = { false },
+            httpPoster = { _, _ ->
+                posterCalls++
+                200 to null
+            }
+        )
+        assertFalse(offlineRes.remoteDelivered)
+        assertTrue(offlineRes.isOffline)
+        assertTrue(offlineRes.savedLocally)
+        assertEquals(0, posterCalls)
+
+        // When primary (ShipMyForm) returns HTTP 403, dispatcher falls back to FormSubmit AJAX
+        val calledEndpoints = mutableListOf<String>()
+        val fallbackRes = FeedbackDispatcher.dispatchFeedbackWithResult(
+            context = context,
+            name = "Online User",
+            problemsFaced = "Testing 403 fallback delivery",
+            updateSuggestion = "Add bookmarks export",
+            appSuggestion = "Helpful PDF suite",
+            networkChecker = { true },
+            httpPoster = { endpoint, _ ->
+                calledEndpoints.add(endpoint)
+                if (endpoint == FeedbackDispatcher.SHIPMYFORM_ENDPOINT) {
+                    403 to "Remote delivery failed (HTTP 403: Forbidden)"
+                } else {
+                    200 to null
+                }
+            }
+        )
+        assertTrue(fallbackRes.remoteDelivered)
+        assertFalse(fallbackRes.isOffline)
+        assertEquals(200, fallbackRes.statusCode)
+        assertEquals(FeedbackDraft.STATUS_SENT, fallbackRes.draft!!.deliveryStatus)
+        assertEquals(
+            listOf(FeedbackDispatcher.SHIPMYFORM_ENDPOINT, FeedbackDispatcher.FORMSUBMIT_AJAX_ENDPOINT),
+            calledEndpoints
+        )
+    }
+
+    @Test
+    fun `feedback form shows Wi-Fi or net offline popup dialog when device is disconnected`() {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val shadowCm = shadowOf(cm)
+
+        // Ensure online first verifies isNetworkAvailable returns true with Wi-Fi + INTERNET capability
+        val activeNet = cm.activeNetwork
+        if (activeNet != null) {
+            val wifiCaps = ShadowNetworkCapabilities.newInstance()
+            shadowOf(wifiCaps).apply {
+                addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            }
+            shadowCm.setNetworkCapabilities(activeNet, wifiCaps)
+            assertTrue(FeedbackDispatcher.isNetworkAvailable(context))
+        }
+
+        // Now turn all networks / Wi-Fi OFF
+        shadowCm.clearAllNetworks()
+        assertFalse(FeedbackDispatcher.isNetworkAvailable(context))
+
+        composeRule.setContent {
+            AcrobatTheme {
+                Box(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    FeedbackFormCard()
+                }
+            }
+        }
+
+        composeRule.onNodeWithTag("feedback_input_problems")
+            .performScrollTo()
+            .performTextInput("Test feedback while offline")
+        composeRule.onNodeWithTag("submit_feedback_button")
+            .performScrollTo()
+            .performClick()
+        composeRule.waitForIdle()
+
+        // Explicit offline Wi-Fi/internet popup must appear and form text must remain preserved
+        composeRule.onNodeWithTag("feedback_offline_dialog").assertExists()
+        composeRule.onNodeWithTag("feedback_offline_title").assertIsDisplayed()
+        composeRule.onNodeWithTag("feedback_offline_message").assertIsDisplayed()
+        composeRule.onNodeWithTag("feedback_offline_settings_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("feedback_offline_dismiss_button")
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("feedback_offline_dialog").assertDoesNotExist()
+        composeRule.onNodeWithTag("feedback_delivered_state").assertDoesNotExist()
+        composeRule.onNodeWithText("Test feedback while offline").assertExists()
+    }
+
+    @Test
+    fun `animated transition cleanly switches from Terms and Conditions gate to main document viewer`() {
+        var requiresConsent by mutableStateOf(true)
+        var activeScreen by mutableStateOf(AppScreen.HOME)
+
+        composeRule.setContent {
+            AcrobatTheme {
+                AnimatedContent(
+                    targetState = requiresConsent,
+                    label = "TestConsentTransition",
+                    transitionSpec = com.example.ui.navigation.NavigationTransitions.legalConsentToMainSpec()
+                ) { showConsent ->
+                    if (showConsent) {
+                        LegalConsentGateScreen(
+                            triggerReason = LegalConsentManager.ConsentTriggerReason.FIRST_INSTALL,
+                            onAccept = {
+                                LegalConsentManager.recordAcceptance(context, currentVersionCode = 530L, currentVersionName = "5.3.0")
+                                requiresConsent = false
+                            },
+                            onDeny = {}
+                        )
+                    } else {
+                        AnimatedContent(
+                            targetState = activeScreen,
+                            label = "TestScreenTransition",
+                            transitionSpec = com.example.ui.navigation.NavigationTransitions.appScreenSpec()
+                        ) { screen ->
+                            when (screen) {
+                                AppScreen.LEGAL_CENTER -> LegalPrivacyCenterScreen(onBack = { activeScreen = AppScreen.HOME })
+                                AppScreen.READER -> Text("PDF Document Viewer", modifier = Modifier.testTag("test_reader_viewer"))
+                                else -> Text("Main Document Library", modifier = Modifier.testTag("test_main_library"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Start on Terms & Conditions gate
+        composeRule.onNodeWithTag("legal_consent_checkbox").performClick()
+        composeRule.onNodeWithTag("legal_consent_accept_button").performClick()
+        composeRule.waitForIdle()
+
+        // Smooth transition completes into Main Document Library without leftover consent gate
+        assertFalse(LegalConsentManager.needsConsent(context, currentVersionCode = 530L))
+        composeRule.onNodeWithTag("legal_consent_accept_button").assertDoesNotExist()
+        composeRule.onNodeWithTag("test_main_library").assertIsDisplayed()
+
+        // Navigating to Legal Center -> Reader uses directional appScreenSpec smoothly
+        activeScreen = AppScreen.LEGAL_CENTER
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("legal_policy_index_list").assertIsDisplayed()
+
+        activeScreen = AppScreen.READER
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("test_reader_viewer").assertIsDisplayed()
     }
 }

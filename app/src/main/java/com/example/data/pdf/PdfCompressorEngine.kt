@@ -102,6 +102,19 @@ object PdfCompressorEngine {
             pfd = ParcelFileDescriptor.open(inputFile, ParcelFileDescriptor.MODE_READ_ONLY)
             renderer = PdfRenderer(pfd)
             val totalPages = renderer.pageCount
+            if (totalPages <= 0) {
+                return@withContext CompressionResult(
+                    isSuccess = false,
+                    outputFile = null,
+                    originalSizeBytes = originalSize,
+                    compressedSizeBytes = 0,
+                    savedSizeBytes = 0,
+                    reductionPercent = 0f,
+                    pageCount = 0,
+                    timeTakenMs = System.currentTimeMillis() - startTime,
+                    errorMessage = "Source PDF has no readable pages."
+                )
+            }
 
             pdfDocument = PdfDocument()
 
@@ -188,8 +201,9 @@ object PdfCompressorEngine {
                 pageCount = totalPages,
                 timeTakenMs = timeTaken
             )
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "Failed to compress PDF", e)
+            runCatching { if (outputFile.exists()) outputFile.delete() }
             CompressionResult(
                 isSuccess = false,
                 outputFile = null,

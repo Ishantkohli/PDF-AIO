@@ -31,6 +31,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -124,14 +126,23 @@ fun QrCameraScannerDialog(
         }
     }
 
+    fun startCameraCaptureSafely() {
+        try {
+            val uri = createTempQrUri()
+            tempCameraUri = uri
+            cameraQrLauncher.launch(uri)
+        } catch (e: Exception) {
+            scanError = "Unable to open camera: ${e.localizedMessage ?: "No camera app available"}"
+            Toast.makeText(context, "Unable to open camera", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // Camera Permission Launcher
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            val uri = createTempQrUri()
-            tempCameraUri = uri
-            cameraQrLauncher.launch(uri)
+            startCameraCaptureSafely()
         } else {
             Toast.makeText(context, "Camera permission needed to scan QR code", Toast.LENGTH_SHORT).show()
         }
@@ -151,9 +162,7 @@ fun QrCameraScannerDialog(
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
         if (hasCamPerm) {
-            val uri = createTempQrUri()
-            tempCameraUri = uri
-            cameraQrLauncher.launch(uri)
+            startCameraCaptureSafely()
         } else {
             cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
         }
@@ -214,8 +223,11 @@ fun QrCameraScannerDialog(
                         }
                     }
 
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = AdfTextSecondary)
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "Close QR Scanner", tint = AdfTextSecondary)
                     }
                 }
 
@@ -232,7 +244,17 @@ fun QrCameraScannerDialog(
                     contentAlignment = Alignment.Center
                 ) {
                     // High-contrast Black & White Reticle Canvas
-                    Canvas(modifier = Modifier.fillMaxSize()) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .semantics {
+                                contentDescription = if (isDecoding) {
+                                    "Decoding QR code matrix"
+                                } else {
+                                    "Optical black and white QR code alignment reticle"
+                                }
+                            }
+                    ) {
                         val w = size.width
                         val h = size.height
                         val arm = 42f

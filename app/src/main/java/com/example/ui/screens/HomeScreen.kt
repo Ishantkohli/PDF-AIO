@@ -5,6 +5,8 @@ import android.content.Context
 import android.os.Build
 import android.os.Environment
 import android.text.format.Formatter
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
@@ -21,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -139,10 +142,7 @@ fun HomeScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 if (activity != null) {
-                    DisplayRefreshRateManager.unlockMaxRefreshRate(activity)
-                    if (DisplayRefreshRateManager.currentRefreshRate.value < 60) {
-                        DisplayRefreshRateManager.setTargetRefreshRate(activity, 60)
-                    }
+                    DisplayRefreshRateManager.applyPreferredOrNative(activity)
                 }
                 val currentPerm = DeviceDocumentScanner.hasStoragePermission(context)
                 if (currentPerm != hasStoragePerm) {
@@ -155,6 +155,11 @@ fun HomeScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    BackHandler(enabled = isSelectionMode) {
+        isSelectionMode = false
+        selectedDocIds.clear()
     }
 
     val documentPickerLauncher = rememberLauncherForActivityResult(
@@ -231,10 +236,7 @@ fun HomeScreen(
 
     LaunchedEffect(Unit) {
         if (activity != null) {
-            DisplayRefreshRateManager.unlockMaxRefreshRate(activity)
-            if (DisplayRefreshRateManager.currentRefreshRate.value < 60) {
-                DisplayRefreshRateManager.setTargetRefreshRate(activity, 60)
-            }
+            DisplayRefreshRateManager.applyPreferredOrNative(activity)
         }
         val savedFolder = DeviceDocumentScanner.getPersistedTreeUri(context)
         if (savedFolder != null) {
@@ -450,7 +452,7 @@ fun HomeScreen(
                         onClick = { showCoreSuiteMenu = true },
                         modifier = Modifier
                             .testTag("core_suite_menu_button")
-                            .size(42.dp)
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                     ) {
                         Box(
                             modifier = Modifier
@@ -531,7 +533,7 @@ fun HomeScreen(
                                     isSelectionMode = false
                                     selectedDocIds.clear()
                                 },
-                                modifier = Modifier.size(36.dp)
+                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             ) {
                                 Icon(Icons.Default.Close, contentDescription = "Exit Selection", tint = AdfTextPrimary)
                             }
@@ -647,7 +649,7 @@ fun HomeScreen(
                                         DeviceDocumentScanner.recordStoragePermissionGranted(context)
                                         hasStoragePerm = true
                                     },
-                                    modifier = Modifier.size(30.dp)
+                                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 ) {
                                     Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = AdfTextMuted, modifier = Modifier.size(16.dp))
                                 }
@@ -700,7 +702,7 @@ fun HomeScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                         ) {
-                                            Icon(Icons.Default.Sort, contentDescription = "Sort", tint = AdfElectricCyan, modifier = Modifier.size(13.dp))
+                                            Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort", tint = AdfElectricCyan, modifier = Modifier.size(13.dp))
                                             Spacer(modifier = Modifier.width(4.dp))
                                             Text(text = sortOption.label, color = AdfTextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                         }
@@ -1043,6 +1045,11 @@ fun HomeScreen(
                                     showCategoryAssignDialog = listOf(item.originalDoc)
                                 }
                             },
+                            onMoveToVault = {
+                                if (item.originalDoc != null) {
+                                    viewModel.moveDocumentToVault(item.originalDoc)
+                                }
+                            },
                             onDelete = {
                                 if (item.originalDoc != null) {
                                     viewModel.deleteDocument(item.originalDoc)
@@ -1092,7 +1099,15 @@ fun HomeScreen(
                 Button(
                     onClick = {
                         showStoragePermissionDialog = false
-                        manageStorageLauncher.launch(DeviceDocumentScanner.getManageStorageIntent(context))
+                        try {
+                            manageStorageLauncher.launch(DeviceDocumentScanner.getManageStorageIntent(context))
+                        } catch (_: Exception) {
+                            Toast.makeText(
+                                context,
+                                "Unable to open All Files Access settings; use Select Folder (SAF) instead.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = AdfElectricCyan),
                     shape = RoundedCornerShape(10.dp)
@@ -1402,6 +1417,7 @@ fun UnifiedDocumentCard(
     onToggleFavorite: () -> Unit,
     onTogglePin: () -> Unit = {},
     onAssignCategory: () -> Unit = {},
+    onMoveToVault: () -> Unit = {},
     onDelete: () -> Unit,
     onPreviewFirstPage: () -> Unit = {}
 ) {
@@ -1572,7 +1588,7 @@ fun UnifiedDocumentCard(
             // Quick Pure Viewer Button
             IconButton(
                 onClick = onOpenPureViewer,
-                modifier = Modifier.size(36.dp)
+                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             ) {
                 AdfIcon.PureViewer(size = 18.dp, primaryColor = AdfElectricCyan, accentColor = Color(0xFF10B981))
             }
@@ -1580,7 +1596,7 @@ fun UnifiedDocumentCard(
             // Favorite Star
             IconButton(
                 onClick = onToggleFavorite,
-                modifier = Modifier.size(36.dp)
+                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             ) {
                 AdfIcon.Star(
                     size = 18.dp,
@@ -1594,7 +1610,7 @@ fun UnifiedDocumentCard(
             Box {
                 IconButton(
                     onClick = { showMenu = true },
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                 ) {
                     AdfIcon.MenuDots(size = 18.dp, color = AdfTextSecondary)
                 }
@@ -1682,6 +1698,16 @@ fun UnifiedDocumentCard(
                         )
                     }
                     if (doc.originalDoc != null) {
+                        if (doc.isPdf) {
+                            DropdownMenuItem(
+                                text = { Text("Move to Private Vault", color = Color(0xFF10B981)) },
+                                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = Color(0xFF10B981), modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    showMenu = false
+                                    onMoveToVault()
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Delete Document", color = AdfCoral) },
                             leadingIcon = { AdfIcon.Delete(size = 18.dp, color = AdfCoral) },

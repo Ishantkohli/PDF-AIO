@@ -59,7 +59,14 @@ fun AnnotationToolbar(
     val supportsColorPalette = activeTool == AnnotationTool.PEN ||
         activeTool == AnnotationTool.HIGHLIGHT ||
         activeTool == AnnotationTool.UNDERLINE ||
-        activeTool == AnnotationTool.STRIKETHROUGH
+        activeTool == AnnotationTool.STRIKETHROUGH ||
+        activeTool == AnnotationTool.RECTANGLE ||
+        activeTool == AnnotationTool.CIRCLE ||
+        activeTool == AnnotationTool.ARROW ||
+        activeTool == AnnotationTool.TEXT_BOX ||
+        activeTool == AnnotationTool.STICKY_NOTE ||
+        activeTool == AnnotationTool.STAMP ||
+        activeTool == AnnotationTool.WHITEOUT
 
     Column(
         modifier = modifier
@@ -294,6 +301,63 @@ fun AnnotationToolbar(
                             viewModel.setActiveTool(AnnotationTool.STRIKETHROUGH)
                             viewModel.setActiveColor(0xFFDC2626)
                             viewModel.setActiveStrokeWidth(3f)
+                            showColorPicker = true
+                        }
+                    }
+                )
+
+                // Vector Rectangle Shape
+                ToolIconButton(
+                    icon = Icons.Default.CropSquare,
+                    label = "Rect",
+                    isSelected = activeTool == AnnotationTool.RECTANGLE,
+                    selectedColor = Color(0xFF38BDF8),
+                    customTestTag = "tool_rectangle",
+                    onClick = {
+                        if (activeTool == AnnotationTool.RECTANGLE) {
+                            showColorPicker = !showColorPicker
+                        } else {
+                            viewModel.setActiveTool(AnnotationTool.RECTANGLE)
+                            if (activeColor == 0x66FDE047L) viewModel.setActiveColor(0xFF2563EB)
+                            viewModel.setActiveStrokeWidth(4f)
+                            showColorPicker = true
+                        }
+                    }
+                )
+
+                // Vector Circle/Ellipse Shape
+                ToolIconButton(
+                    icon = Icons.Default.RadioButtonUnchecked,
+                    label = "Circle",
+                    isSelected = activeTool == AnnotationTool.CIRCLE,
+                    selectedColor = Color(0xFF38BDF8),
+                    customTestTag = "tool_circle",
+                    onClick = {
+                        if (activeTool == AnnotationTool.CIRCLE) {
+                            showColorPicker = !showColorPicker
+                        } else {
+                            viewModel.setActiveTool(AnnotationTool.CIRCLE)
+                            if (activeColor == 0x66FDE047L) viewModel.setActiveColor(0xFF2563EB)
+                            viewModel.setActiveStrokeWidth(4f)
+                            showColorPicker = true
+                        }
+                    }
+                )
+
+                // Vector Arrow Callout
+                ToolIconButton(
+                    icon = Icons.Default.ArrowOutward,
+                    label = "Arrow",
+                    isSelected = activeTool == AnnotationTool.ARROW,
+                    selectedColor = Color(0xFF38BDF8),
+                    customTestTag = "tool_arrow",
+                    onClick = {
+                        if (activeTool == AnnotationTool.ARROW) {
+                            showColorPicker = !showColorPicker
+                        } else {
+                            viewModel.setActiveTool(AnnotationTool.ARROW)
+                            if (activeColor == 0x66FDE047L) viewModel.setActiveColor(0xFFDC2626)
+                            viewModel.setActiveStrokeWidth(4f)
                             showColorPicker = true
                         }
                     }

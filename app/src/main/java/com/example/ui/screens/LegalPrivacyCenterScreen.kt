@@ -116,7 +116,7 @@ fun LegalPrivacyCenterScreen(
                             )
                             Text(
                                 text = if (selectedPolicy == null) {
-                                    "10 Official Policies • PDF (AIO) v5.3.0"
+                                    "10 Official Policies • PDF (AIO) v${com.example.BuildConfig.VERSION_NAME}"
                                 } else {
                                     "${selectedPolicy?.fileName} • Updated ${selectedPolicy?.lastUpdated}"
                                 },
@@ -192,6 +192,7 @@ fun LegalPrivacyCenterScreen(
             AnimatedContent(
                 targetState = selectedPolicy,
                 label = "LegalCenterViewTransition",
+                transitionSpec = com.example.ui.navigation.NavigationTransitions.legalDetailSpec(),
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = 680.dp)
@@ -530,7 +531,7 @@ private fun launchDeveloperEmail(context: Context) {
     try {
         val uri = Uri.parse(
             "mailto:${LegalPoliciesRepository.DEVELOPER_EMAIL}" +
-                "?subject=${Uri.encode("PDF (AIO) v5.3.0 Legal / Privacy Inquiry")}"
+                "?subject=${Uri.encode("PDF (AIO) v${com.example.BuildConfig.VERSION_NAME} Legal / Privacy Inquiry")}"
         )
         val intent = Intent(Intent.ACTION_SENDTO, uri)
         context.startActivity(Intent.createChooser(intent, "Contact Developer"))

@@ -1,0 +1,782 @@
+# ADF AIO — COMPLETE BUG FIXING, FUNCTIONAL IMPROVEMENT & PERFORMANCE OPTIMIZATION
+
+## ROLE & EXPECTATIONS
+
+Act as a Senior Android Software Engineer, Android Application Architect, QA Engineer, UI/UX Designer, Computer Vision Engineer, and Performance Optimization Specialist.
+
+You are working on an existing production Android application: **ADF AIO (PDF AIO)**.
+
+Your responsibility is to inspect the complete existing source code, identify the root causes of the problems described below, implement proper permanent solutions, and improve the overall application quality.
+
+This is NOT a request to apply superficial fixes or modify only the UI.
+
+You must understand the existing architecture, dependencies, application lifecycle, Android compatibility, background execution, document processing, scanner implementation, and UI rendering before making changes.
+
+**PRIMARY OBJECTIVE: Make ADF AIO stable, reliable, professionally engineered, responsive, and production-ready.**
+
+---
+
+# PHASE 1 — COMPLETE SOURCE CODE AUDIT
+
+Before implementing anything:
+
+1. Inspect the entire project structure.
+2. Understand the existing architecture and application flow.
+3. Identify the programming languages, frameworks, libraries, and dependencies.
+4. Inspect AndroidManifest.xml, Gradle configurations, permissions, services, receivers, providers, and intent filters.
+5. Review update-checking and APK installation mechanisms.
+6. Review PDF-to-Word conversion implementation.
+7. Review document scanner and image-processing pipelines.
+8. Review navigation, layouts, responsive UI, and application lifecycle.
+9. Inspect database operations, file management, storage permissions, and background tasks.
+10. Identify outdated dependencies, deprecated APIs, memory leaks, resource leaks, and inefficient operations.
+
+Do not assume that existing implementations are correct.
+
+Create a root-cause analysis for every issue before modifying the relevant implementation.
+
+Preserve existing working functionality.
+
+Do not remove features, change application branding, or redesign unrelated screens unnecessarily.
+
+---
+
+# PHASE 2 — FIX AUTOMATIC UPDATE NOTIFICATIONS
+
+## Current problem
+
+Currently, update notifications are displayed only when the user opens ADF AIO.
+
+This is unacceptable for a production application.
+
+Whenever I publish a new application update, existing users should receive an update notification without having to manually open the application.
+
+## Required implementation
+
+Implement a proper background update-notification architecture.
+
+### Requirements
+
+1. Users must be notified about new releases even when they have not opened the application.
+2. The notification system must not depend exclusively on the application being launched.
+3. Use Firebase Cloud Messaging (FCM) or an appropriate reliable push-notification architecture.
+4. Implement a suitable backend or release-trigger mechanism that detects new published releases.
+5. Whenever a new official release is published, trigger notifications for eligible existing installations.
+6. Use the existing GitHub release/update infrastructure wherever practical.
+7. Avoid unnecessary continuous background services and battery-draining polling.
+8. Properly handle FCM registration tokens, token refresh, and invalid or expired tokens.
+9. Implement Android notification channels.
+10. Handle Android 13+ notification permission requirements.
+11. Handle notification delivery and user interaction correctly.
+12. Tapping the notification should open the appropriate update details or update screen.
+13. Avoid duplicate notifications for the same release.
+14. Store and compare release identifiers or version codes to prevent repeated notifications.
+15. Handle network failures, offline devices, and delayed delivery.
+16. Ensure users receive relevant notifications when their devices reconnect, subject to push-service delivery constraints.
+17. Provide a secure and maintainable notification infrastructure.
+
+### Important technical requirements
+
+- Do not pretend that local WorkManager tasks alone can provide instant notifications when the app has not been opened.
+- Do not rely on periodic background polling as the primary notification mechanism.
+- Do not hardcode Firebase credentials or expose server secrets inside the Android application.
+- Implement backend authentication and secure token management.
+- Respect user notification permissions and Android notification settings.
+- Avoid sending notifications to obsolete or unsupported application versions.
+
+### Release notification example
+
+Title: ADF AIO Update Available
+
+Message: A new version of ADF AIO is available. Update now to enjoy the latest improvements and fixes.
+
+The release notification should be triggered automatically by the official release publishing process.
+
+Document the complete deployment requirements, including Firebase configuration, backend setup, secrets, and GitHub Actions if applicable.
+
+If the existing project does not have a backend, explain the required infrastructure and implement the most practical secure solution rather than pretending the feature works without one.
+
+---
+
+# PHASE 3 — FIX INCORRECT ANDROID APP INTENT FILTERS
+
+## Current problem
+
+ADF AIO appears in Android's application chooser when opening almost every type of file.
+
+For example, when I attempt to install a random APK file, Android displays three options:
+
+- Stock Android APK Installer
+- PDF AIO
+- Another APK installer
+
+ADF AIO should never appear as an APK installer or as an application for unsupported file types.
+
+## Required implementation
+
+Restrict ADF AIO's Android intent filters to the file types it genuinely supports.
+
+### Supported file types
+
+- PDF: application/pdf
+- TXT: text/plain
+
+### Requirements
+
+1. Inspect all activities and intent filters in AndroidManifest.xml.
+2. Identify overly broad MIME types and wildcard intent filters.
+3. Remove unsupported file associations.
+4. Remove incorrect application chooser registrations.
+5. Ensure ADF AIO is not offered for APK installation.
+6. Ensure ADF AIO does not appear for images, videos, audio, archives, executables, or unrelated document formats unless explicitly supported by an existing legitimate feature.
+7. Ensure PDF files can still be opened directly using ADF AIO.
+8. Ensure TXT files can still be opened directly using ADF AIO.
+9. Correctly handle ACTION_VIEW and ACTION_SEND where appropriate.
+10. Properly validate incoming content URIs.
+11. Handle ContentResolver MIME types and file extensions safely.
+12. Handle missing MIME types and incorrect provider metadata without accepting arbitrary unsupported files.
+13. Preserve compatibility with Android's Storage Access Framework and third-party file managers.
+
+### Validation
+
+Test using:
+
+- PDF files
+- TXT files
+- APK files
+- JPG and PNG images
+- MP4 videos
+- ZIP archives
+- DOCX documents
+- Unknown file extensions
+
+Expected result:
+
+ADF AIO must appear only when the selected file is PDF or TXT.
+
+Do not break existing PDF and TXT opening functionality.
+
+---
+
+# PHASE 4 — FIX PDF TO WORD CONVERSION
+
+## Current problem
+
+When a user converts a PDF into a Word document and opens the generated Word file, its content appears as random characters, strange sentences, or encrypted-looking text instead of the actual document content.
+
+This indicates a potentially serious problem in the conversion, encoding, document generation, or file-opening pipeline.
+
+## Required investigation
+
+Inspect the entire PDF-to-Word conversion pipeline.
+
+Investigate:
+
+1. PDF text extraction.
+2. Character encoding.
+3. Unicode handling.
+4. Font mapping.
+5. Special characters.
+6. Paragraph and line-break preservation.
+7. DOCX generation.
+8. XML generation and encoding.
+9. ZIP packaging and document structure.
+10. File MIME types.
+11. Output file extensions.
+12. Document-opening and sharing implementation.
+
+### Required corrections
+
+- Generate genuine, standards-compliant Microsoft Word DOCX documents.
+- Ensure DOCX files contain valid Open XML structures.
+- Ensure XML content uses correct UTF-8 encoding.
+- Ensure extracted text is correctly mapped into Word paragraphs and runs.
+- Prevent binary PDF data from being accidentally interpreted as document text.
+- Ensure generated DOCX files have valid ZIP structures.
+- Ensure the main document XML and required relationships are correctly generated.
+- Preserve readable text, paragraphs, and basic formatting wherever possible.
+- Properly handle Unicode, Hindi, English, special symbols, and multilingual content.
+- Handle scanned/image-only PDFs appropriately. If OCR is needed, use an appropriate OCR implementation or clearly explain its limitations.
+- Never generate a file that appears successfully converted when its content is corrupted.
+- Provide meaningful error messages when conversion is unsuccessful.
+
+### Validation
+
+Test the conversion using:
+
+- Simple text-based PDFs.
+- PDFs with multiple pages.
+- PDFs containing tables.
+- PDFs containing different fonts.
+- PDFs containing Hindi and English text.
+- PDFs containing special characters.
+- Scanned PDFs.
+- PDFs containing mixed formatting.
+
+Open the generated files in compatible Word processors, including Microsoft Word and LibreOffice where available.
+
+The converted document must display actual readable content, not random or corrupted characters.
+
+---
+
+# PHASE 5 — PROFESSIONAL DOCUMENT SCANNER IMPROVEMENT
+
+## Current problem
+
+The scanner has two modes:
+
+1. Auto Mode
+2. Manual Mode
+
+Both modes need improvement.
+
+The attached screenshot demonstrates the current Auto Mode problem.
+
+The cyan polygon represents the detected document boundary.
+
+Currently, the scanner sometimes detects the document incorrectly, includes surrounding backgrounds, produces misaligned corners, or captures areas outside the actual document.
+
+The objective is to make document detection accurate, stable, and professionally usable.
+
+## A. AUTO MODE — INTELLIGENT DOCUMENT DETECTION
+
+### Current problem
+
+Auto Mode attempts to detect and capture documents automatically.
+
+However:
+
+- It sometimes detects the surrounding background.
+- The detected quadrilateral is not properly aligned with the document.
+- Its corners sometimes extend beyond the document.
+- It may detect an incorrect boundary.
+- It sometimes captures unnecessary background areas.
+- The document boundary may fluctuate or move unnecessarily.
+
+### Required improvements
+
+Implement a more reliable document detection pipeline.
+
+Investigate the existing computer vision implementation before replacing anything.
+
+Improve:
+
+1. Document edge detection.
+2. Contour detection.
+3. Quadrilateral detection.
+4. Corner identification.
+5. Perspective correction.
+6. Boundary alignment.
+7. Background rejection.
+8. Document confidence scoring.
+9. Detection stability across consecutive camera frames.
+10. Low-light and uneven-lighting handling.
+
+### Detection behaviour
+
+The scanner should:
+
+- Identify the actual document boundaries.
+- Prefer the largest plausible document quadrilateral within the camera frame.
+- Avoid treating tables, floors, walls, screens, or unrelated background objects as documents.
+- Detect all four document corners accurately.
+- Maintain stable corner positions rather than constantly shifting.
+- Avoid capturing surrounding background unnecessarily.
+- Reject unreliable detections instead of producing incorrect automatic captures.
+- Handle documents placed at different angles.
+- Support different document sizes and orientations.
+- Handle partially visible documents appropriately.
+
+Use temporal smoothing or an appropriate tracking mechanism to prevent detection instability.
+
+Introduce a confidence threshold.
+
+Only automatically capture when:
+
+- All four corners are detected reliably.
+- The document boundary is sufficiently stable.
+- The document is reasonably positioned.
+- Camera movement is sufficiently low.
+- The image quality is acceptable.
+
+If detection confidence is insufficient, wait for a better frame rather than automatically capturing an incorrect image.
+
+### Cyan boundary improvements
+
+Improve the cyan document-detection overlay.
+
+Requirements:
+
+- Precisely follow the detected document edges.
+- Align all four corners accurately.
+- Display visible corner indicators.
+- Avoid unnecessary flickering.
+- Update smoothly.
+- Use a clear visual distinction between detected and uncertain boundaries.
+
+The overlay must accurately represent the actual detected document, not an approximate or incorrectly positioned polygon.
+
+## B. MANUAL MODE — IMPROVED MANUAL DOCUMENT CAPTURE
+
+Manual Mode allows users to adjust the cyan document boundary themselves.
+
+Improve this experience.
+
+### Requirements
+
+1. Provide accurate and responsive corner handles.
+2. Allow users to move each corner independently.
+3. Make the handles easy to select on smaller phone screens.
+4. Prevent corners from moving outside the valid image area.
+5. Maintain a valid quadrilateral.
+6. Prevent crossing or inverted document boundaries.
+7. Improve edge alignment and snapping where appropriate.
+8. Provide smooth corner movement.
+9. Preserve the original camera image while users adjust the boundaries.
+10. Add a clear visual indication of the selected corner.
+11. Ensure the final crop uses the actual adjusted coordinates.
+12. Apply perspective correction correctly after confirmation.
+
+Manual Mode must give users complete control over the document crop.
+
+Do not allow the visual boundary to differ from the actual final cropped output.
+
+## C. PERSPECTIVE CORRECTION
+
+Implement or improve perspective transformation.
+
+The final document should appear as though it was photographed directly from above.
+
+Requirements:
+
+- Correct trapezoidal distortion.
+- Preserve document proportions where possible.
+- Avoid unnecessary stretching.
+- Avoid cutting off document edges.
+- Maintain readable text.
+- Produce a properly aligned rectangular output.
+
+---
+
+# PHASE 6 — FIX AUTOMATIC FILTER APPLICATION
+
+## Current problem
+
+After capturing a document using the scanner, the application automatically applies a black-and-white filter.
+
+The user does not get the opportunity to see the original image first.
+
+Additionally, the Original filter is currently placed at the end of the filter selection list.
+
+This is incorrect.
+
+## Required implementation
+
+Make Original the default scanner image-processing mode.
+
+### Requirements
+
+1. Immediately after capturing an image, show the original unfiltered image.
+2. Do not automatically apply black-and-white processing.
+3. Do not automatically apply grayscale.
+4. Do not automatically apply enhanced contrast.
+5. Do not automatically apply any other visual filter.
+6. Preserve the original captured image.
+7. Place Original at the beginning of the filter selection list.
+8. Make Original the default selected filter.
+9. Apply other filters only when the user explicitly selects them.
+10. Ensure switching between filters does not permanently overwrite the original image.
+11. Allow users to return to Original at any time.
+12. Ensure the final exported PDF reflects the filter explicitly selected by the user.
+13. Preserve image quality and resolution.
+14. Avoid unnecessary repeated image compression.
+
+### Expected filter order
+
+1. Original
+2. Grayscale
+3. Black & White
+4. Enhanced
+5. Other existing filters
+
+Preserve any additional existing filters and functionality.
+
+### Expected workflow
+
+Capture document → Display original image → Allow manual crop adjustments → Show filter options → User selects an optional filter → Save or export.
+
+Original must remain the default throughout the workflow unless the user explicitly selects another option.
+
+---
+
+# PHASE 7 — COMPLETE APPLICATION BUG AND GLITCH AUDIT
+
+Do not restrict testing to the seven reported problems.
+
+Perform a complete application-wide quality audit.
+
+Identify and fix issues ranging from minor UI glitches to critical functional failures.
+
+### A. Functional bugs
+
+Inspect:
+
+- Buttons that do not respond.
+- Broken navigation.
+- Incorrect screen transitions.
+- Incorrect file handling.
+- Failed file conversions.
+- Incorrect output files.
+- Broken sharing functionality.
+- Incorrect permissions.
+- Unexpected application crashes.
+- Background-task failures.
+- Incorrect error handling.
+- Inconsistent application state.
+- Data loss and file corruption.
+
+### B. UI/UX bugs
+
+Inspect:
+
+- Misaligned elements.
+- Incorrect padding and margins.
+- Overlapping elements.
+- Text clipping.
+- Incorrect font scaling.
+- Broken scrolling.
+- Inconsistent icons.
+- Incorrect colors.
+- Broken animations.
+- Inconsistent navigation.
+- Unresponsive touch areas.
+- Dialog and bottom-sheet layout problems.
+- Keyboard overlapping input fields.
+
+### C. Performance bugs
+
+Inspect:
+
+- Memory leaks.
+- Excessive CPU usage.
+- Excessive battery consumption.
+- Main-thread blocking.
+- Unnecessary background operations.
+- Repeated image decoding.
+- Excessive bitmap allocation.
+- Inefficient PDF rendering.
+- Slow application startup.
+- Slow screen transitions.
+- Unnecessary recompositions or view redraws.
+- Inefficient database queries.
+- Resource leaks.
+
+### D. Stability and reliability
+
+Inspect:
+
+- Application lifecycle handling.
+- Activity recreation.
+- Configuration changes.
+- Process termination and restoration.
+- Low-memory situations.
+- Storage limitations.
+- Network interruptions.
+- Permission denial.
+- Corrupted files.
+- Unexpected user input.
+
+### Important
+
+Do not simply document bugs.
+
+Fix the root causes whenever possible.
+
+If a problem cannot safely be fixed, explain the reason, its impact, and the recommended solution.
+
+Do not introduce temporary workarounds that conceal underlying problems.
+
+---
+
+# PHASE 8 — UNIVERSAL RESPONSIVE UI/UX OPTIMIZATION
+
+## Objective
+
+Make ADF AIO visually consistent and functional across a wide range of Android devices and screen configurations.
+
+Do not optimize exclusively for one particular phone or screen resolution.
+
+### Devices and form factors to support
+
+- Samsung Galaxy S series.
+- Samsung Galaxy A series.
+- Samsung Galaxy Z Fold series.
+- Samsung Galaxy Z Flip series.
+- Google Pixel devices.
+- OnePlus devices.
+- Xiaomi and Redmi devices.
+- POCO devices.
+- Realme devices.
+- OPPO devices.
+- Vivo devices.
+- Motorola devices.
+- Tablets.
+- Large-screen Android devices.
+- Foldable devices.
+- Dual-screen Android devices.
+- Small-screen Android phones.
+- Devices with different aspect ratios.
+- Devices with display cutouts and punch-hole cameras.
+- Devices with gesture navigation.
+- Devices with three-button navigation.
+
+iPhone and iPhone Fold-style screen configurations may be considered as visual reference scenarios, but do not claim native iOS compatibility for this Android application.
+
+### Responsive design requirements
+
+1. Use adaptive layouts instead of fixed screen dimensions.
+2. Properly support portrait and landscape orientations.
+3. Support changing screen dimensions during fold/unfold transitions.
+4. Support different display densities.
+5. Respect Android system insets.
+6. Properly handle status bars and navigation bars.
+7. Support edge-to-edge layouts where appropriate.
+8. Prevent content from being hidden behind camera cutouts.
+9. Ensure dialogs and bottom sheets adapt to screen dimensions.
+10. Make touch targets comfortable on smaller screens.
+11. Prevent text clipping and overlapping.
+12. Support Android font scaling and accessibility settings.
+13. Maintain consistent spacing and visual hierarchy.
+14. Ensure scanner controls remain accessible on different aspect ratios.
+15. Ensure PDF viewing and editing layouts adapt to available screen space.
+
+### Foldable-specific requirements
+
+For Galaxy Z Fold-style devices:
+
+- Adapt layouts when the device unfolds.
+- Use the available larger display efficiently.
+- Support folding and unfolding without restarting unnecessarily.
+- Handle posture and configuration changes correctly.
+- Avoid stretched mobile layouts on larger screens.
+
+For Galaxy Z Flip-style devices:
+
+- Ensure the main application layout works correctly on the cover/main display where supported.
+- Adapt to compact screen dimensions.
+- Prevent controls from becoming inaccessible.
+
+The goal is consistent functionality and professional presentation across supported Android form factors.
+
+---
+
+# PHASE 9 — 60 FPS PERFORMANCE OPTIMIZATION
+
+## Objective
+
+Optimize ADF AIO for a smooth, consistent 60 FPS experience.
+
+The application should use a 60 FPS rendering target and avoid intentionally throttling animations or rendering to 30 FPS or 40 FPS.
+
+### Requirements
+
+1. Target a consistent 60 FPS rendering experience.
+2. Use appropriate Android frame scheduling and Choreographer APIs where relevant.
+3. Optimize animation frame pacing.
+4. Avoid unnecessary UI redraws.
+5. Prevent expensive operations on the main thread.
+6. Optimize image and bitmap processing.
+7. Optimize scanner camera preview rendering.
+8. Optimize PDF page rendering.
+9. Avoid unnecessary recompositions.
+10. Optimize scrolling performance.
+11. Avoid frame drops caused by excessive allocations.
+12. Optimize transitions, dialogs, and bottom sheets.
+13. Use background dispatchers for expensive processing.
+14. Prevent memory pressure from degrading UI performance.
+15. Measure actual frame performance instead of assuming the app is smooth.
+
+### Performance expectations
+
+- Target 60 FPS for supported UI rendering.
+- Use a 60 FPS cap for application-controlled animations where appropriate.
+- Do not unnecessarily force the entire device display refresh rate to 60 Hz.
+- Respect hardware and operating-system scheduling.
+- Do not claim guaranteed 60 FPS when hardware limitations, thermal throttling, or system-level restrictions prevent it.
+- Do not reduce functionality or image quality merely to achieve a frame-rate target.
+
+### Performance testing
+
+Measure:
+
+- Average frame time.
+- Frame deadline misses.
+- Janky frames.
+- CPU usage.
+- GPU workload.
+- Memory consumption.
+- Application startup time.
+- Scanner preview smoothness.
+- PDF rendering responsiveness.
+
+Use Android Studio Profiler, Macrobenchmark, JankStats, or suitable tools depending on the existing architecture.
+
+The goal is a stable, smooth, responsive experience rather than simply displaying a 60 FPS label.
+
+---
+
+# PHASE 10 — TESTING AND REGRESSION PREVENTION
+
+After implementation, conduct comprehensive testing.
+
+### Mandatory test categories
+
+**Update system**
+- New release published.
+- Existing installation receives a notification without manually opening the app.
+- Duplicate notification prevention.
+- Notification permission denied.
+- Offline device reconnects.
+- Invalid or refreshed FCM token.
+
+**File associations**
+- Open PDF.
+- Open TXT.
+- Attempt to open APK.
+- Attempt to open image.
+- Attempt to open ZIP.
+- Attempt to open DOCX.
+
+**PDF-to-Word**
+- Single-page conversion.
+- Multi-page conversion.
+- Unicode content.
+- Hindi and English content.
+- Tables.
+- Scanned PDFs.
+- Opening the output in compatible Word processors.
+
+**Scanner**
+- Auto Mode.
+- Manual Mode.
+- Different document angles.
+- Uneven lighting.
+- Shadows.
+- Different document sizes.
+- Background rejection.
+- Perspective correction.
+- Original filter default.
+- Optional filter application.
+- Final PDF export.
+
+**UI and performance**
+- Small phones.
+- Large phones.
+- Foldable devices.
+- Tablets.
+- Portrait and landscape.
+- Font scaling.
+- Navigation modes.
+- Long scrolling sessions.
+- Repeated screen transitions.
+- Low-memory scenarios.
+
+Run available unit tests, integration tests, UI tests, and build verification.
+
+Add regression tests for every major bug fixed.
+
+---
+
+# PHASE 11 — IMPLEMENTATION RULES
+
+Follow these engineering rules throughout the project.
+
+1. Do not rewrite the entire application unnecessarily.
+2. Do not remove existing working features.
+3. Do not introduce unnecessary dependencies.
+4. Avoid deprecated Android APIs.
+5. Follow modern Android development best practices.
+6. Keep the code modular and maintainable.
+7. Use appropriate error handling.
+8. Avoid hardcoded secrets.
+9. Avoid blocking the main thread.
+10. Respect Android permissions and lifecycle requirements.
+11. Maintain backward compatibility wherever reasonably possible.
+12. Keep the existing branding and application identity.
+13. Do not introduce misleading functionality.
+14. Do not mark unfinished functionality as completed.
+15. Do not hide errors using empty catch blocks.
+16. Do not disable features simply to avoid fixing their bugs.
+17. Do not make unsupported claims about compatibility or performance.
+
+Every change must have a technical justification.
+
+---
+
+# PHASE 12 — FINAL DELIVERY REPORT
+
+After completing the work, provide a detailed implementation report.
+
+Include:
+
+### 1. Root-cause analysis
+Explain what caused each original problem.
+
+### 2. Changes implemented
+List all modified files and explain what was changed.
+
+### 3. Bug-fixing report
+Separate critical, major, moderate, and minor issues.
+
+### 4. Update infrastructure
+Explain the notification architecture, backend requirements, Firebase configuration, and release-trigger mechanism.
+
+### 5. Scanner improvements
+Explain the changes to Auto Mode, Manual Mode, detection accuracy, perspective correction, and filter handling.
+
+### 6. Conversion improvements
+Explain how DOCX generation and text encoding were corrected.
+
+### 7. UI/UX improvements
+Explain responsive layout and foldable-device compatibility.
+
+### 8. Performance report
+Provide measured FPS, frame-time, memory, and performance results where testing is possible.
+
+### 9. Testing report
+List tests performed, results, failures, and remaining limitations.
+
+### 10. Build verification
+Ensure the application compiles successfully and produces the expected APK/AAB artifacts.
+
+### 11. Remaining issues
+Clearly disclose anything that requires external infrastructure, physical-device testing, credentials, or additional work.
+
+---
+
+# FINAL ACCEPTANCE CRITERIA
+
+The implementation is considered complete only when:
+
+- Update notifications no longer depend exclusively on opening the application.
+- ADF AIO appears only for supported PDF and TXT file associations.
+- APK installation chooser behaviour is corrected.
+- PDF-to-Word generates readable, valid DOCX files.
+- Auto Scanner detects document boundaries accurately and avoids unnecessary background capture.
+- Manual Scanner provides reliable corner adjustment.
+- Original is the default scanner filter.
+- Other filters are applied only after explicit user selection.
+- Existing application features continue working.
+- Major and minor bugs have been investigated and addressed.
+- Responsive layouts work across supported Android form factors.
+- The application targets smooth 60 FPS rendering where hardware and system conditions permit.
+- No new critical regressions are introduced.
+- The final build succeeds.
+
+**MOST IMPORTANT INSTRUCTION: Do not stop after producing an audit report or implementation plan. Actually inspect, modify, implement, test, and verify the code.**
+
+Work systematically, prioritize root-cause fixes, and deliver production-quality engineering rather than superficial modifications.
+
+If external services, credentials, physical devices, or backend infrastructure are required, identify them explicitly and complete every part that can be implemented locally.
+
+Do not fabricate test results or claim that something works without verification.

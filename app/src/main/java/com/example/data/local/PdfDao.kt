@@ -129,6 +129,25 @@ interface PdfDao {
     @Query("DELETE FROM signatures WHERE id = :id")
     suspend fun deleteSignatureById(id: Long)
 
+    // --- Private Document Vault ---
+    @Query("SELECT * FROM vault_documents ORDER BY addedTimestamp DESC")
+    fun getAllVaultDocuments(): Flow<List<VaultDocumentEntity>>
+
+    @Query("SELECT * FROM vault_documents ORDER BY addedTimestamp DESC")
+    suspend fun getAllVaultDocumentsSync(): List<VaultDocumentEntity>
+
+    @Query("SELECT * FROM vault_documents WHERE id = :id LIMIT 1")
+    suspend fun getVaultDocumentByIdSync(id: Long): VaultDocumentEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertVaultDocument(item: VaultDocumentEntity): Long
+
+    @Query("UPDATE vault_documents SET lastAccessedTimestamp = :timestamp WHERE id = :id")
+    suspend fun updateVaultLastAccessed(id: Long, timestamp: Long = System.currentTimeMillis())
+
+    @Delete
+    suspend fun deleteVaultDocument(item: VaultDocumentEntity)
+
     @Query("DELETE FROM documents WHERE isSample = 1")
     suspend fun deleteSampleDocuments()
 }

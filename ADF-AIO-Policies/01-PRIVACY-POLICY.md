@@ -41,9 +41,9 @@ All document content remains on your device under your control:
 
 The **Feedback Form** saves every feedback entry locally as a structured draft in private `SharedPreferences` (`user_feedback_records`):
 
-- When you explicitly tap **Submit Feedback to Developer**, the form fields you entered (sender name, problems faced, update suggestion, app suggestion, and app version) are transmitted over HTTPS to **ShipMyForm** (`https://shipmyform.com/to/ishantkohlikohli@gmail.com`) for delivery to the developer.
+- When you explicitly tap **Submit Feedback to Developer**, the app first checks device connectivity (`ACCESS_NETWORK_STATE`) and shows an offline popup if Wi-Fi/internet is off; when online, the form fields you entered (sender name, problems faced, update suggestion, app suggestion, and app version) are transmitted over HTTPS to **ShipMyForm** (`https://shipmyform.com/to/ishantkohlikohli@gmail.com`) with **FormSubmit** (`https://formsubmit.co/ajax/ishantkohlikohli@gmail.com`) fallback for delivery to the developer.
 - No PDF documents, device files, or background telemetry are ever attached automatically.
-- If the network is unavailable or remote delivery fails, the UI reports delivery failure honestly while preserving your local draft with **Retry Send**, **Open Email App (`mailto:ishantkohlikohli@gmail.com`)**, **Edit Draft**, and **Delete Draft** controls.
+- If the network is offline, the app prompts you to enable Wi-Fi or mobile internet while preserving your typed input; if remote delivery still fails, the UI reports delivery failure honestly while preserving your local draft with **Retry Send**, **Open Email App (`mailto:ishantkohlikohli@gmail.com`)**, **Edit Draft**, and **Delete Draft** controls.
 
 ## 6. Network Activity & GitHub Releases Updater
 
@@ -57,8 +57,8 @@ Core PDF features require **no internet connection**. Outbound HTTPS requests oc
 
 - **`CAMERA`:** Used solely when you open the in-app Document Scanner or QR Scanner.
 - **`READ_EXTERNAL_STORAGE` (`maxSdkVersion="32"`), `WRITE_EXTERNAL_STORAGE` (`maxSdkVersion="29"`), & `MANAGE_EXTERNAL_STORAGE` (Android 11+, Optional):** Used to browse, scan, rename, and save PDF/TXT documents across Internal Storage and External Storage (SD cards). You may alternatively open individual files or folders via Android SAF without granting All Files Access.
-- **`INTERNET`:** Used strictly for the GitHub Releases update checker and user-submitted Feedback Form.
-- **`POST_NOTIFICATIONS`, `RECEIVE_BOOT_COMPLETED`, `SCHEDULE_EXACT_ALARM`, & `REQUEST_INSTALL_PACKAGES`:** Used for the 8-hour periodic update check notification and installing user-confirmed APK updates from GitHub Releases.
+- **`INTERNET` & `ACCESS_NETWORK_STATE`:** Used strictly for the GitHub Releases update checker, user-submitted Feedback Form, and detecting whether Wi-Fi or mobile internet is offline before submitting feedback.
+- **`POST_NOTIFICATIONS`, `RECEIVE_BOOT_COMPLETED`, & `REQUEST_INSTALL_PACKAGES`:** Used for the 8-hour periodic inexact update check notification and installing user-confirmed APK updates from GitHub Releases.
 
 ## 8. Android Backup Disabled
 

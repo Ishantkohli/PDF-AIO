@@ -242,7 +242,8 @@ fun SupportDonateScreen(
                                         Toast.makeText(context, "UPI ID copied: $upiId", Toast.LENGTH_SHORT).show()
                                     },
                                     modifier = Modifier
-                                        .size(36.dp)
+                                        .defaultMinSize(48.dp, 48.dp)
+                                        .size(48.dp)
                                         .clip(CircleShape)
                                         .background(primaryColor.copy(alpha = 0.2f))
                                 ) {

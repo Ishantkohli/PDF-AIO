@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -31,8 +32,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.DocumentEntity
 import com.example.data.pdf.PdfCompressorEngine
+import com.example.ui.ConversionQualityMode
 import com.example.ui.PdfViewModel
 import com.example.ui.theme.*
 import kotlinx.coroutines.Dispatchers
@@ -55,7 +58,36 @@ fun PdfCompressorTab(
     var selectedFileName by remember { mutableStateOf("No file selected") }
     var selectedFileSize by remember { mutableStateOf(0L) }
 
-    var selectedPreset by remember { mutableStateOf(PdfCompressorEngine.CompressionPreset.RECOMMENDED) }
+    val qualityModes by viewModel.conversionQualityModes.collectAsStateWithLifecycle()
+    val hubQualityMode = qualityModes[7] ?: ConversionQualityMode.HIGH_QUALITY
+
+    var tempSourceFile by remember { mutableStateOf<File?>(null) }
+    DisposableEffect(Unit) {
+        onDispose {
+            tempSourceFile?.delete()
+        }
+    }
+
+    var lastSyncedHubMode by remember { mutableStateOf(hubQualityMode) }
+    var selectedPreset by remember {
+        mutableStateOf(
+            if (hubQualityMode == ConversionQualityMode.FAST) {
+                PdfCompressorEngine.CompressionPreset.EXTREME
+            } else {
+                PdfCompressorEngine.CompressionPreset.HIGH_QUALITY
+            }
+        )
+    }
+    LaunchedEffect(hubQualityMode) {
+        if (hubQualityMode != lastSyncedHubMode) {
+            lastSyncedHubMode = hubQualityMode
+            selectedPreset = if (hubQualityMode == ConversionQualityMode.FAST) {
+                PdfCompressorEngine.CompressionPreset.EXTREME
+            } else {
+                PdfCompressorEngine.CompressionPreset.HIGH_QUALITY
+            }
+        }
+    }
     var customQuality by remember { mutableFloatStateOf(70f) }
     var customScale by remember { mutableFloatStateOf(0.85f) }
     var stripMetadata by remember { mutableStateOf(true) }
@@ -84,19 +116,30 @@ fun PdfCompressorTab(
     ) { uri ->
         uri?.let {
             scope.launch(Dispatchers.IO) {
+                val tempFile = File(context.cacheDir, "compress_source_${System.currentTimeMillis()}.pdf")
                 try {
-                    val tempFile = File(context.cacheDir, "compress_source_${System.currentTimeMillis()}.pdf")
-                    context.contentResolver.openInputStream(uri)?.use { input ->
+                    val copiedBytes = context.contentResolver.openInputStream(uri)?.use { input ->
                         tempFile.outputStream().use { output -> input.copyTo(output) }
+                    } ?: 0L
+                    if (copiedBytes <= 0L || !tempFile.exists() || tempFile.length() == 0L) {
+                        tempFile.delete()
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(context, "Could not load selected PDF", Toast.LENGTH_SHORT).show()
+                        }
+                        return@launch
                     }
+                    val resolvedName = getFileNameFromUri(context, uri) ?: tempFile.name
                     withContext(Dispatchers.Main) {
+                        tempSourceFile?.takeIf { it.absolutePath != tempFile.absolutePath }?.delete()
+                        tempSourceFile = tempFile
                         selectedFile = tempFile
                         selectedFileUri = uri
-                        selectedFileName = getFileNameFromUri(context, uri) ?: tempFile.name
+                        selectedFileName = resolvedName
                         selectedFileSize = tempFile.length()
                         compressionResult = null
                     }
                 } catch (e: Exception) {
+                    tempFile.delete()
                     withContext(Dispatchers.Main) {
                         Toast.makeText(context, "Could not load selected PDF", Toast.LENGTH_SHORT).show()
                     }
@@ -566,7 +609,7 @@ fun PdfCompressorTab(
                                     )
                                 }
 
-                                Icon(Icons.Default.ArrowForward, contentDescription = null, tint = AdfEmerald)
+                                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = AdfEmerald)
 
                                 Column {
                                     Text("Compressed Size", color = AdfTextMuted, fontSize = 11.sp)
@@ -600,19 +643,23 @@ fun PdfCompressorTab(
                             ) {
                                 Button(
                                     onClick = {
-                                        val uri = FileProvider.getUriForFile(
-                                            context,
-                                            "${context.packageName}.fileprovider",
-                                            result.outputFile
-                                        )
-                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "application/pdf"
-                                            putExtra(Intent.EXTRA_STREAM, uri)
-                                            putExtra(Intent.EXTRA_SUBJECT, result.outputFile.name)
-                                            clipData = android.content.ClipData.newUri(context.contentResolver, result.outputFile.name, uri)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        try {
+                                            val uri = FileProvider.getUriForFile(
+                                                context,
+                                                "${context.packageName}.fileprovider",
+                                                result.outputFile
+                                            )
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/pdf"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                putExtra(Intent.EXTRA_SUBJECT, result.outputFile.name)
+                                                clipData = android.content.ClipData.newUri(context.contentResolver, result.outputFile.name, uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(shareIntent, "Share Compressed PDF"))
+                                        } catch (e: Exception) {
+                                            Toast.makeText(context, "Unable to share file: ${e.localizedMessage ?: "No share app found"}", Toast.LENGTH_SHORT).show()
                                         }
-                                        context.startActivity(Intent.createChooser(shareIntent, "Share Compressed PDF"))
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = AdfEmerald),
                                     shape = RoundedCornerShape(10.dp),
@@ -648,13 +695,15 @@ fun PdfCompressorTab(
 private fun getFileNameFromUri(context: Context, uri: Uri): String? {
     var name: String? = null
     if (uri.scheme == "content") {
-        val cursor = context.contentResolver.query(uri, null, null, null, null)
-        cursor?.use {
-            if (it.moveToFirst()) {
-                val index = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (index != -1) name = it.getString(index)
+        try {
+            val cursor = context.contentResolver.query(uri, null, null, null, null)
+            cursor?.use {
+                if (it.moveToFirst()) {
+                    val index = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (index != -1) name = it.getString(index)
+                }
             }
-        }
+        } catch (_: Exception) {}
     }
     if (name == null) {
         name = uri.path?.let { p ->

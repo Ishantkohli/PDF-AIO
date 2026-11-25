@@ -81,7 +81,7 @@ object LegalPoliciesRepository {
                     ),
                     PolicySection(
                         "5. Feedback Form & Local Drafts",
-                        "Entering feedback inside Feedback Form stores a draft locally in private SharedPreferences (user_feedback_records). When you explicitly tap Submit Feedback to Developer, your entered form fields (name, problem description, update suggestion, app suggestion, and app version) are transmitted over HTTPS to ShipMyForm (https://shipmyform.com/to/$DEVELOPER_EMAIL). No PDF documents or private files are attached. If offline or delivery fails, the draft remains safely on-device with Retry Send, Email App, Edit, and Delete controls."
+                        "Entering feedback inside Feedback Form stores a draft locally in private SharedPreferences (user_feedback_records). When you explicitly tap Submit Feedback to Developer, the app first checks ConnectivityManager to alert you with a popup if Wi-Fi or internet is offline, and when online transmits only your entered form fields (name, problem description, update suggestion, app suggestion, and app version) over HTTPS to ShipMyForm (https://shipmyform.com/to/$DEVELOPER_EMAIL) with FormSubmit (https://formsubmit.co) fallback. No PDF documents or private files are attached. If delivery fails, the draft remains safely on-device with Retry Send, Email App, Edit, and Delete controls."
                     ),
                     PolicySection(
                         "6. GitHub Releases Updater & External Links",
@@ -89,7 +89,7 @@ object LegalPoliciesRepository {
                     ),
                     PolicySection(
                         "7. Permissions & Android Backup Disabled",
-                        "Declares CAMERA (scanner & QR reader), READ_EXTERNAL_STORAGE (maxSdk 32) & WRITE_EXTERNAL_STORAGE (maxSdk 29) + optional MANAGE_EXTERNAL_STORAGE for Internal & External (SD Card) storage browsing, plus INTERNET, POST_NOTIFICATIONS, RECEIVE_BOOT_COMPLETED, SCHEDULE_EXACT_ALARM, and REQUEST_INSTALL_PACKAGES for the GitHub updater and user-submitted feedback. android:allowBackup=\"false\" disables Android cloud auto-backup."
+                        "Declares CAMERA (scanner & QR reader), READ_EXTERNAL_STORAGE (maxSdk 32) & WRITE_EXTERNAL_STORAGE (maxSdk 29) + optional MANAGE_EXTERNAL_STORAGE for Internal & External (SD Card) storage browsing, plus INTERNET, ACCESS_NETWORK_STATE, POST_NOTIFICATIONS, RECEIVE_BOOT_COMPLETED, and REQUEST_INSTALL_PACKAGES for the GitHub updater and user-submitted feedback. android:allowBackup=\"false\" disables Android cloud auto-backup."
                     ),
                     PolicySection(
                         "8. User Controls, Deletion & Contact",
@@ -213,7 +213,7 @@ object LegalPoliciesRepository {
                     ),
                     PolicySection(
                         "3. Feedback Form Delivery & External Links",
-                        "Submitting the Feedback Form transmits only the typed feedback fields over HTTPS to ShipMyForm (https://shipmyform.com) for delivery to $DEVELOPER_EMAIL. Portfolio ($DEVELOPER_WEBSITE), UPI donation intents, and social links open external browsers or client apps under their own terms."
+                        "Submitting the Feedback Form transmits only the typed feedback fields over HTTPS to ShipMyForm (https://shipmyform.com) with FormSubmit (https://formsubmit.co) fallback for delivery to $DEVELOPER_EMAIL. Portfolio ($DEVELOPER_WEBSITE), UPI donation intents, and social links open external browsers or client apps under their own terms."
                     )
                 )
             ),

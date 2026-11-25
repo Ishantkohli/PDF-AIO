@@ -26,6 +26,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -84,7 +86,7 @@ fun SignatureVaultScreen(viewModel: PdfViewModel) {
         var selectedDocId by remember { mutableLongStateOf(currentDoc?.id ?: documents.firstOrNull()?.id ?: 0L) }
         val targetDoc = documents.find { it.id == selectedDocId } ?: currentDoc
         val docPages = targetDoc?.pageCount ?: 1
-        var stampTargetPage by remember { mutableIntStateOf(0) }
+        var stampTargetPage by remember(selectedDocId) { mutableIntStateOf(0) }
         var stampPlacement by remember { mutableStateOf("BOTTOM_RIGHT") }
 
         AlertDialog(
@@ -123,14 +125,20 @@ fun SignatureVaultScreen(viewModel: PdfViewModel) {
                                         if (isSel) AdfElectricCyan else AdfBorderSubtle
                                     )
                                 ),
-                                modifier = Modifier.clickable { selectedDocId = doc.id }
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .clickable { selectedDocId = doc.id }
                             ) {
-                                Text(
-                                    text = doc.title.take(18),
-                                    fontSize = 11.sp,
-                                    color = if (isSel) AdfElectricCyan else AdfTextPrimary,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = doc.title.take(18),
+                                        fontSize = 11.sp,
+                                        color = if (isSel) AdfElectricCyan else AdfTextPrimary
+                                    )
+                                }
                             }
                         }
                     }
@@ -181,16 +189,21 @@ fun SignatureVaultScreen(viewModel: PdfViewModel) {
                                 color = if (isSelected) AdfElectricCyan else AdfSurfaceCard,
                                 modifier = Modifier
                                     .weight(1f)
+                                    .defaultMinSize(minHeight = 48.dp)
                                     .clickable { stampPlacement = preset }
                             ) {
-                                Text(
-                                    text = label,
-                                    color = if (isSelected) AdfMidnightBackground else AdfTextPrimary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    textAlign = TextAlign.Center,
+                                Box(
+                                    contentAlignment = Alignment.Center,
                                     modifier = Modifier.padding(vertical = 8.dp)
-                                )
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (isSelected) AdfMidnightBackground else AdfTextPrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
                             }
                         }
                     }
@@ -230,7 +243,8 @@ fun SignatureVaultScreen(viewModel: PdfViewModel) {
                             colorHex = parsedColorHex,
                             posX = posX,
                             posY = posY,
-                            saveToVault = false
+                            saveToVault = false,
+                            targetDoc = targetDoc
                         )
                         stampingSignature = null
                         viewModel.navigateTo(AppScreen.READER)
@@ -444,25 +458,32 @@ fun SignatureVaultScreen(viewModel: PdfViewModel) {
                                 val isInkSelected = selectedInkColor.hex == ink.hex
                                 Box(
                                     modifier = Modifier
-                                        .size(28.dp)
+                                        .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(ink.color)
-                                        .border(
-                                            width = if (isInkSelected) 2.5.dp else 1.dp,
-                                            color = if (isInkSelected) AdfElectricCyan else Color.Transparent,
-                                            shape = CircleShape
-                                        )
                                         .clickable { selectedInkColor = ink }
                                         .testTag("vault_ink_${ink.name.lowercase().replace(" ", "_")}"),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    if (isInkSelected) {
-                                        Icon(
-                                            imageVector = Icons.Default.Check,
-                                            contentDescription = ink.name,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(14.dp)
-                                        )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .background(ink.color)
+                                            .border(
+                                                width = if (isInkSelected) 2.5.dp else 1.dp,
+                                                color = if (isInkSelected) AdfElectricCyan else Color.Transparent,
+                                                shape = CircleShape
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (isInkSelected) {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = ink.name,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -620,7 +641,13 @@ fun SavedSignatureCard(
                         )
                     }
                 } else {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .semantics {
+                                contentDescription = "Hand-drawn signature preview for ${signature.title}"
+                            }
+                    ) {
                         try {
                             val strokes = JSONArray(signature.pathsJson)
                             for (s in 0 until strokes.length()) {

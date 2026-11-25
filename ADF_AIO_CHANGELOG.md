@@ -1,0 +1,22 @@
+# ADF AIO — Changelog
+
+## [Phase 0 — Audit, Baseline Stabilization & Core Infrastructure]
+- Added master engineering documentation suite (`ADF_AIO_FEATURE_AUDIT.md`, `ADF_AIO_ARCHITECTURE_PLAN.md`, `ADF_AIO_IMPLEMENTATION_ROADMAP.md`, `ADF_AIO_SECURITY_REVIEW.md`, `ADF_AIO_TEST_REPORT.md`, `ADF_AIO_CHANGELOG.md`).
+- Hardened `PdfRendererManager`, `PdfExportEngine.getPdfPageCountFromUri`, and `PdfViewModel` (`openDocument`, `countPdfPagesSafely`) against `Throwable` errors (rethrowing `CancellationException`) and added PDFBox page-count fallback so unrenderable/synthetic test PDFs never leak file descriptors or crash coroutine scopes.
+- Introduced shared vector infrastructure: `PdfPageRangeParser`, `PdfBoxVectorEngine`, `PdfPageNumberingEngine`, and `PdfAcroFormEngine`.
+
+## [Phase 1 — Core PDF Editing & Form Infrastructure] *(Completed & Verified — 74/74 tests passing)*
+- Feature 1: Advanced Vector Page Organizer (`PdfBoxVectorEngine.organizeSlotsVector` + `PageManagerScreen.kt` with Undo/Redo, CW `+90°`/CCW `-90°` rotation, Move-to-Page-N, always-visible Select All, multi-page/range `+ From PDF` & page-specific PDF replacement, and Save New Copy vs atomic Overwrite Original PDF).
+- Feature 2: Complete PDF Annotation Studio (`RECTANGLE`, `CIRCLE`, `ARROW` shapes, unified edit/move/resize/delete selection, vector editable `PDAnnotation` export & flattened content stream export).
+- Feature 3: Enhanced Electronic Signature (rotation angle slider + canvas `-15°`/`+15°` floating adjusters, resize, Printed Name & Date Stamp metadata caption, multi-signature placement Done bar, explicit non-PKI disclosure, editable vs flattened export).
+- Feature 4: Genuine `PDAcroForm` Interactive Form Filler (`PdfAcroFormEngine` + `FormFillOverlay` supporting text/multiline/checkbox/radio/choice fields, maxLength & required/read-only enforcement, XFA read-only detection & banner, Reset confirmation, Save Editable by default + optional Flatten PDF export, plus Freeform mode switch).
+- Feature 26: Lossless Vector Watermark customizer (`pageRangeSpec`, font size, position presets, alpha & tiling) & Full Header/Footer Vector Page Numbering Engine (`PdfPageNumberingEngine` + `PageNumberingDialog` supporting `1`/`I`/`i`/`A`/`a`, start #, prefix/suffix, range filter, skip cover page, Save Copy vs Overwrite Original).
+- Verification: `PdfPageRangeParser` bounds checking tightened across single and range tokens; `Phase1FeaturesTest` (9 tests) + all 65 baseline tests (74 total) verified passing with 0 failures.
+
+## [Phase 2 — Security, Privacy Vault & Rich PDF Comparison] *(Completed & Verified — 83/83 tests passing)*
+- Feature 16: Private Document Vault (`VaultCryptoEngine` Keystore AES-256-GCM `ADFV1` envelope, `BiometricAuthHelper` with `BIOMETRIC_STRONG | BIOMETRIC_WEAK | DEVICE_CREDENTIAL`, Room v3 `vault_documents` + `MIGRATION_2_3`, configurable auto-lock `0`/`60`/`300s`, ephemeral preview cache wipe on lock/background/exit, import/move/restore, secure overwrite-before-delete).
+- Feature 17: Granular Owner/User Permissions Lock (`PdfSecurityEngine.PermissionOptions` + `AccessPermission` toggles for print, faithful print, copy, accessible copy, modify, annotate, fill forms, assemble) & Security Inspector summary card in `SecurityAndMetadataTab`.
+- Feature 18: Full Info Dictionary + safe XMP Metadata Inspector (`parseXmpFieldsSafe`) & verified One-Tap Privacy Scrubber (`scrubAllMetadata`).
+- Feature 5: Enhanced Permanent Redaction & Search-and-Redact (`SearchAndRedactDialog` supporting `CUSTOM_TEXT`, `REGEX`, `EMAIL`, `PHONE`, `SSN_TAX_ID`, `CARD_NUMBER` via `PdfTextLayoutEngine`, compact-screen scroll handling, and `auditPendingRedactions` pre-redaction security audit in `ReaderScreen`).
+- Feature 25: Synchronized Rich PDF Diff / Compare (`PdfDiffScreen` synchronized `0.75x–3.0x` zoom across Side-by-Side & Pixel Visual modes, changed-page jump chips via `MyersDiff.computePerPageSummary`, pixel sensitivity slider `8..64`, and dual `Markdown` + PDFBox vector `PDF` report export via `FileProvider`).
+- Build/Test Environment & Verification: Configured local Maven repo cache hint in `app/build.gradle.kts` when `/home/appuser/.m2/repository` exists to avoid Robolectric rate-limiting, switched `MyersDiff.generateComparisonPdfReport` to `pdfbox-android` (`PDDocument` + `sanitizeWinAnsi`), and verified **83 / 83 unit + Robolectric tests passing (`0 failures`, `0 skipped`)** plus clean `compile_applet` build.

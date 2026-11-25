@@ -297,7 +297,7 @@ class RedactionSecurityMigrationTest {
         FrameworkSQLiteOpenHelperFactory().create(config).writableDatabase.close()
 
         val migratedDb = Room.databaseBuilder(context, PdfDatabase::class.java, dbName)
-            .addMigrations(PdfDatabase.MIGRATION_1_2)
+            .addMigrations(PdfDatabase.MIGRATION_1_2, PdfDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
 

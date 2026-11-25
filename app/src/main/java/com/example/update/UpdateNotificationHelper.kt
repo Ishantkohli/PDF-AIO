@@ -57,10 +57,14 @@ object UpdateNotificationHelper {
                 action = "ACTION_OPEN_UPDATE_DIALOG"
                 putExtra("open_update_dialog", true)
                 putExtra("version_name", releaseInfo.versionName)
+                putExtra("version_code", releaseInfo.versionCode)
                 putExtra("release_title", releaseInfo.releaseTitle)
                 putExtra("release_notes", releaseInfo.releaseNotes)
                 putExtra("download_url", releaseInfo.downloadUrl)
+                putExtra("apk_file_name", releaseInfo.apkFileName)
                 putExtra("apk_size", releaseInfo.apkSize)
+                putExtra("published_at", releaseInfo.publishedAt)
+                putExtra("html_url", releaseInfo.htmlUrl)
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
 

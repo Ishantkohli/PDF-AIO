@@ -5,6 +5,7 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.LruCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -39,13 +40,14 @@ class PdfRendererManager(val file: File) {
             fileDescriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             pdfRenderer = PdfRenderer(fileDescriptor!!)
             pageCount = pdfRenderer?.pageCount ?: 0
-        } catch (e: Exception) {
-            try { pdfRenderer?.close() } catch (ignored: Exception) {}
-            try { fileDescriptor?.close() } catch (ignored: Exception) {}
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            try { pdfRenderer?.close() } catch (_: Throwable) {}
+            try { fileDescriptor?.close() } catch (_: Throwable) {}
             pdfRenderer = null
             fileDescriptor = null
-            Log.e("PdfRendererManager", "Error opening PDF document", e)
-            throw e
+            Log.e("PdfRendererManager", "Error opening PDF document", t)
+            throw t
         }
     }
 
@@ -145,7 +147,7 @@ class PdfRendererManager(val file: File) {
                 source.recycle()
             }
             return output
-        } catch (e: Exception) {
+        } catch (_: Throwable) {
             return source
         }
     }
@@ -173,14 +175,16 @@ class PdfRendererManager(val file: File) {
     }
 
     fun close() {
-        try {
-            pdfRenderer?.close()
-            pdfRenderer = null
-        } catch (ignored: Exception) {}
-        try {
-            fileDescriptor?.close()
-            fileDescriptor = null
-        } catch (ignored: Exception) {}
-        memoryCache.evictAll()
+        synchronized(this) {
+            try {
+                pdfRenderer?.close()
+                pdfRenderer = null
+            } catch (ignored: Exception) {}
+            try {
+                fileDescriptor?.close()
+                fileDescriptor = null
+            } catch (ignored: Exception) {}
+            memoryCache.evictAll()
+        }
     }
 }
