@@ -215,9 +215,15 @@ fun ReaderScreen(viewModel: PdfViewModel) {
         }
     }
 
-    // 4-Option Share Sheet & Bookmarks Sheet
+    // 5-Option Share Sheet, Password, Delete & Bookmarks Sheet
     var showShareSheet by remember { mutableStateOf(false) }
     var isPreparingShare by remember { mutableStateOf(false) }
+    var shareErrorMessage by remember { mutableStateOf<String?>(null) }
+    var showReaderPasswordDialog by remember { mutableStateOf(false) }
+    var isSettingReaderPassword by remember { mutableStateOf(false) }
+    var readerPasswordError by remember { mutableStateOf<String?>(null) }
+    var showReaderDeleteDialog by remember { mutableStateOf(false) }
+    var isDeletingReaderDoc by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
 
     // Permanent Redaction Sanitization & Search-and-Redact States
@@ -657,11 +663,31 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                         }
                                     )
                                     DropdownMenuItem(
-                                        text = { Text("Share / Export (PDF, TXT, DOCX)...", color = AcrobatTextPrimary, fontWeight = FontWeight.SemiBold) },
+                                        text = { Text("Share / Export (PDF, TXT, Image, DOCX)...", color = AcrobatTextPrimary, fontWeight = FontWeight.SemiBold) },
                                         leadingIcon = { Icon(Icons.Default.Share, contentDescription = null, tint = AdfElectricCyan) },
                                         onClick = {
                                             showOptionsMenu = false
+                                            shareErrorMessage = null
                                             showShareSheet = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Set Password (AES-256)...", color = Color(0xFF10B981), fontWeight = FontWeight.SemiBold) },
+                                        leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = Color(0xFF10B981)) },
+                                        modifier = Modifier.testTag("reader_menu_set_password"),
+                                        onClick = {
+                                            showOptionsMenu = false
+                                            readerPasswordError = null
+                                            showReaderPasswordDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Delete Document...", color = AdfCoral, fontWeight = FontWeight.SemiBold) },
+                                        leadingIcon = { Icon(Icons.Default.DeleteForever, contentDescription = null, tint = AdfCoral) },
+                                        modifier = Modifier.testTag("reader_menu_delete_doc"),
+                                        onClick = {
+                                            showOptionsMenu = false
+                                            showReaderDeleteDialog = true
                                         }
                                     )
                                     if (!isPureViewerMode) {
@@ -898,7 +924,7 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    items(count = totalPages) { pageIdx ->
+                    items(count = totalPages, key = { it }) { pageIdx ->
                         val pageBmp = pageBitmaps[pageIdx]
                         var cardScale by remember { mutableFloatStateOf(1f) }
                         var cardOffsetX by remember { mutableFloatStateOf(0f) }
@@ -3368,16 +3394,23 @@ fun ReaderScreen(viewModel: PdfViewModel) {
         )
     }
 
-    // 4-Option Share Modal Bottom Sheet
+    // 5-Option Share Modal Bottom Sheet
     if (showShareSheet && currentDoc != null) {
         ShareOptionsBottomSheet(
             doc = currentDoc!!,
             annotationCount = annotations.size,
             hasWatermark = activeWatermark != null,
             isPreparingShare = isPreparingShare,
-            onDismiss = { showShareSheet = false },
+            errorMessage = shareErrorMessage,
+            onDismiss = {
+                if (!isPreparingShare) {
+                    shareErrorMessage = null
+                    showShareSheet = false
+                }
+            },
             onSelectOption = { option, customName ->
                 isPreparingShare = true
+                shareErrorMessage = null
                 viewModel.prepareShare(option = option, customPdfName = customName) { result ->
                     isPreparingShare = false
                     result.onSuccess { prepared ->
@@ -3388,8 +3421,78 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                             viewModel.postStatusMessage("No app available to share document")
                         }
                     }.onFailure { err ->
-                        viewModel.postStatusMessage(err.localizedMessage ?: "Failed to prepare share file")
+                        val msg = err.localizedMessage ?: "Failed to prepare share file"
+                        shareErrorMessage = msg
+                        viewModel.postStatusMessage(msg)
                     }
+                }
+            }
+        )
+    }
+
+    // Set Password Dialog inside Reader
+    if (showReaderPasswordDialog && currentDoc != null) {
+        val docToLock = currentDoc!!
+        val canReplace = remember(docToLock.id, docToLock.filePath) {
+            !docToLock.isSample && docToLock.filePath.isNotBlank() && runCatching {
+                val f = java.io.File(docToLock.filePath)
+                f.exists() && f.canWrite()
+            }.getOrDefault(false)
+        }
+        com.example.ui.components.SetDocumentPasswordDialog(
+            title = docToLock.title,
+            canReplaceOriginal = canReplace,
+            isEncrypting = isSettingReaderPassword,
+            errorMessage = readerPasswordError,
+            onDismiss = {
+                if (!isSettingReaderPassword) {
+                    readerPasswordError = null
+                    showReaderPasswordDialog = false
+                }
+            },
+            onConfirm = { password, allowPrinting, allowCopying, replaceOriginal ->
+                isSettingReaderPassword = true
+                readerPasswordError = null
+                viewModel.protectUnifiedPdfWithPassword(
+                    doc = docToLock,
+                    deviceFile = null,
+                    userPassword = password,
+                    replaceOriginal = replaceOriginal,
+                    allowPrinting = allowPrinting,
+                    allowCopying = allowCopying
+                ) { res ->
+                    isSettingReaderPassword = false
+                    res.onSuccess { saved ->
+                        showReaderPasswordDialog = false
+                        viewModel.postStatusMessage(
+                            if (replaceOriginal && canReplace) {
+                                "Password set on \"${saved.title}.pdf\" (AES-256)"
+                            } else {
+                                "Saved protected PDF: ${saved.title}.pdf"
+                            }
+                        )
+                    }.onFailure { err ->
+                        readerPasswordError = err.localizedMessage ?: "Failed to encrypt PDF."
+                    }
+                }
+            }
+        )
+    }
+
+    // Delete Document Confirmation Dialog inside Reader
+    if (showReaderDeleteDialog && currentDoc != null) {
+        val docToDelete = currentDoc!!
+        com.example.ui.components.DeleteDocumentConfirmDialog(
+            title = docToDelete.title,
+            isDeviceStorageFile = false,
+            isSample = docToDelete.isSample,
+            isDeleting = isDeletingReaderDoc,
+            onDismiss = { if (!isDeletingReaderDoc) showReaderDeleteDialog = false },
+            onConfirm = {
+                isDeletingReaderDoc = true
+                viewModel.deleteDocument(docToDelete) { _, _ ->
+                    isDeletingReaderDoc = false
+                    showReaderDeleteDialog = false
                 }
             }
         )

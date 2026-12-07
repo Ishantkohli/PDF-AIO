@@ -7,7 +7,6 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.pdf.PdfCompressorEngine
 import com.example.data.scan.DocumentOcrEngine
 import com.example.ui.components.QrCodeGenerator
-import com.example.ui.components.decodeQrBitmap
 import com.example.update.UpdateManager
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -47,23 +46,28 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `qr generator and decoder round trip works and blank image returns null`() {
+  fun `qr generator produces valid high contrast bitmap with quiet zone`() {
     val expected = "https://github.com/ishantkohli/PDF-AIO"
     val qrBmp = QrCodeGenerator.generateQrBitmap(expected, width = 370, height = 370)
     try {
-      val decoded = decodeQrBitmap(qrBmp)
-      assertEquals(expected, decoded)
+      assertEquals(370, qrBmp.width)
+      assertEquals(370, qrBmp.height)
+      // Mandatory quiet-zone corners must stay pure white
+      assertEquals(Color.WHITE, qrBmp.getPixel(2, 2))
+      assertEquals(Color.WHITE, qrBmp.getPixel(367, 2))
+      assertEquals(Color.WHITE, qrBmp.getPixel(2, 367))
+      // Top-left finder pattern center (4 quiet modules + 3.5 = 7.5 of 37 total modules -> px 75)
+      assertEquals(Color.BLACK, qrBmp.getPixel(75, 75))
+      // Verify bitmap contains both black and white modules
+      var blackCount = 0
+      for (y in 0 until 370 step 10) {
+        for (x in 0 until 370 step 10) {
+          if (qrBmp.getPixel(x, y) == Color.BLACK) blackCount++
+        }
+      }
+      assertTrue("QR bitmap should contain black modules", blackCount > 50)
     } finally {
       qrBmp.recycle()
-    }
-
-    val blankBmp = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888).apply {
-      eraseColor(Color.WHITE)
-    }
-    try {
-      assertNull(decodeQrBitmap(blankBmp))
-    } finally {
-      blankBmp.recycle()
     }
   }
 

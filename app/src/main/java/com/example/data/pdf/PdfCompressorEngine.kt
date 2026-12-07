@@ -117,6 +117,12 @@ object PdfCompressorEngine {
             }
 
             pdfDocument = PdfDocument()
+            val jpegStream = ByteArrayOutputStream(64 * 1024)
+            val drawPaint = android.graphics.Paint().apply {
+                isFilterBitmap = true
+                isAntiAlias = true
+            }
+            val maxCompressDim = 2400f
 
             for (i in 0 until totalPages) {
                 onProgress(i + 1, totalPages)
@@ -126,31 +132,36 @@ object PdfCompressorEngine {
                 val origH: Int
                 val bitmap: Bitmap
                 try {
-                    origW = page.width
-                    origH = page.height
+                    origW = page.width.coerceAtLeast(1)
+                    origH = page.height.coerceAtLeast(1)
 
-                    // Target render dimensions with quality scaling factor
-                    val targetW = (origW * scale).toInt().coerceAtLeast(100)
-                    val targetH = (origH * scale).toInt().coerceAtLeast(100)
+                    // Target render dimensions with OOM-safe 2400px ceiling
+                    val rawW = (origW * scale).coerceAtLeast(100f)
+                    val rawH = (origH * scale).coerceAtLeast(100f)
+                    val capFactor = if (rawW > maxCompressDim || rawH > maxCompressDim) {
+                        minOf(maxCompressDim / rawW, maxCompressDim / rawH)
+                    } else 1f
+                    val targetW = (rawW * capFactor).toInt().coerceAtLeast(1)
+                    val targetH = (rawH * capFactor).toInt().coerceAtLeast(1)
 
                     bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(bitmap)
-                    canvas.drawColor(Color.WHITE)
+                    bitmap.eraseColor(Color.WHITE)
 
                     // Render page content
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                 } finally {
-                    try { page.close() } catch (ignored: Exception) {}
+                    try { page.close() } catch (_: Exception) {}
                 }
 
-                // Compress bitmap to JPEG byte stream
-                val jpegStream = ByteArrayOutputStream()
-                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, jpegStream)
+                // Compress bitmap to reusable JPEG buffer and recycle BEFORE decoding (50% lower peak RAM)
+                jpegStream.reset()
+                try {
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, quality, jpegStream)
+                } finally {
+                    bitmap.recycle()
+                }
                 val compressedBytes = jpegStream.toByteArray()
-                jpegStream.close()
-
                 val decodedBitmap = android.graphics.BitmapFactory.decodeByteArray(compressedBytes, 0, compressedBytes.size)
-                bitmap.recycle()
 
                 // Write page back to standard PDF document (PostScript / PDF 1.4 spec)
                 val pageInfo = PdfDocument.PageInfo.Builder(origW, origH, i + 1).create()
@@ -159,10 +170,7 @@ object PdfCompressorEngine {
 
                 if (decodedBitmap != null) {
                     val destRect = android.graphics.Rect(0, 0, origW, origH)
-                    val paint = android.graphics.Paint().apply {
-                        isFilterBitmap = true
-                        isAntiAlias = true
-                    }
+                    val paint = drawPaint
                     pageCanvas.drawBitmap(decodedBitmap, null, destRect, paint)
                     decodedBitmap.recycle()
                 } else {

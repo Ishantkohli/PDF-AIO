@@ -279,6 +279,37 @@ object DocumentScanProcessor {
     }
 
     /**
+     * Generates all live filter preview thumbnails from a single scaled base bitmap
+     * to avoid repeating expensive bitmap downscaling for every filter option.
+     */
+    fun createAllFilterPreviewThumbnails(
+        source: Bitmap,
+        targetSize: Int = 100
+    ): Map<ScanFilter, Bitmap> {
+        val aspect = source.width.toFloat() / source.height.toFloat().coerceAtLeast(1f)
+        val tw = if (aspect >= 1f) targetSize else (targetSize * aspect).toInt().coerceAtLeast(40)
+        val th = if (aspect >= 1f) (targetSize / aspect).toInt().coerceAtLeast(40) else targetSize
+
+        val baseScaled = Bitmap.createScaledBitmap(source, tw, th, true)
+        val thumbs = LinkedHashMap<ScanFilter, Bitmap>(ScanFilter.entries.size)
+        try {
+            ScanFilter.entries.forEach { filterOption ->
+                val processed = if (filterOption == ScanFilter.ORIGINAL) {
+                    baseScaled.copy(baseScaled.config ?: Bitmap.Config.ARGB_8888, false)
+                } else {
+                    processBitmap(baseScaled, filterOption, 0, 1.0f)
+                }
+                thumbs[filterOption] = processed
+            }
+        } finally {
+            if (thumbs.values.none { it === baseScaled } && !baseScaled.isRecycled) {
+                baseScaled.recycle()
+            }
+        }
+        return thumbs
+    }
+
+    /**
      * Compiles a collection of ScannedPages into a finalized Multi-Page PDF Document.
      * Optionally embeds transparent, searchable OCR text operators (and user OCR text overrides) for dual-layer PDF/A standard.
      */

@@ -102,6 +102,39 @@ object PdfExportEngine {
         }
     }
 
+    /**
+     * Renders a [PdfRenderer.Page] safely with a 2400px dimension ceiling, OOM fallback to
+     * 1200px RGB_565, and guaranteed [PdfRenderer.Page.close] via try/finally.
+     */
+    private fun renderPageSafely(
+        page: PdfRenderer.Page,
+        maxDimPx: Int = 2400
+    ): Triple<Int, Int, Bitmap> {
+        val w = page.width.coerceAtLeast(1)
+        val h = page.height.coerceAtLeast(1)
+        return try {
+            val preferredScale = if (maxOf(w, h) > 1200) 1f else 2f
+            val capScale = minOf(preferredScale, maxDimPx.toFloat() / w, maxDimPx.toFloat() / h)
+            val bmpW = (w * capScale).toInt().coerceIn(1, maxDimPx)
+            val bmpH = (h * capScale).toInt().coerceIn(1, maxDimPx)
+            val bitmap = try {
+                Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+            } catch (_: OutOfMemoryError) {
+                val fbScale = minOf(1f, 1200f / w, 1200f / h)
+                Bitmap.createBitmap(
+                    (w * fbScale).toInt().coerceIn(1, 1200),
+                    (h * fbScale).toInt().coerceIn(1, 1200),
+                    Bitmap.Config.RGB_565
+                )
+            }
+            bitmap.eraseColor(Color.WHITE)
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+            Triple(w, h, bitmap)
+        } finally {
+            try { page.close() } catch (_: Exception) {}
+        }
+    }
+
     suspend fun mergePdfs(
         pdfFiles: List<File>,
         outputFile: File
@@ -117,22 +150,17 @@ object PdfExportEngine {
                     pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
                     renderer = PdfRenderer(pfd)
                     for (i in 0 until renderer.pageCount) {
-                        val page = renderer.openPage(i)
-                        val w = page.width
-                        val h = page.height
-                        val scale = if (maxOf(w, h) > 1600) 1 else 2
-                        val bitmap = Bitmap.createBitmap(w * scale, h * scale, Bitmap.Config.ARGB_8888)
-                        bitmap.eraseColor(Color.WHITE)
-                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                        page.close()
-
-                        totalPages++
-                        val pageInfo = PdfDocument.PageInfo.Builder(w, h, totalPages).create()
-                        val newPage = newDoc.startPage(pageInfo)
-                        newPage.canvas.drawColor(Color.WHITE)
-                        newPage.canvas.drawBitmap(bitmap, null, Rect(0, 0, w, h), null)
-                        bitmap.recycle()
-                        newDoc.finishPage(newPage)
+                        val (w, h, bitmap) = renderPageSafely(renderer.openPage(i))
+                        try {
+                            totalPages++
+                            val pageInfo = PdfDocument.PageInfo.Builder(w, h, totalPages).create()
+                            val newPage = newDoc.startPage(pageInfo)
+                            newPage.canvas.drawColor(Color.WHITE)
+                            newPage.canvas.drawBitmap(bitmap, null, Rect(0, 0, w, h), null)
+                            newDoc.finishPage(newPage)
+                        } finally {
+                            bitmap.recycle()
+                        }
                     }
                 } finally {
                     try { renderer?.close() } catch (ignored: Exception) {}
@@ -182,23 +210,17 @@ object PdfExportEngine {
                         val pageCount = renderer.pageCount
 
                         for (i in 0 until pageCount) {
-                            val page = renderer.openPage(i)
-                            val w = page.width
-                            val h = page.height
-
-                            val scale = if (maxOf(w, h) > 1600) 1 else 2
-                            val bitmap = Bitmap.createBitmap(w * scale, h * scale, Bitmap.Config.ARGB_8888)
-                            bitmap.eraseColor(Color.WHITE)
-                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                            page.close()
-
-                            totalMergedPages++
-                            val pageInfo = PdfDocument.PageInfo.Builder(w, h, totalMergedPages).create()
-                            val newPage = newDoc.startPage(pageInfo)
-                            newPage.canvas.drawColor(Color.WHITE)
-                            newPage.canvas.drawBitmap(bitmap, null, Rect(0, 0, w, h), null)
-                            bitmap.recycle()
-                            newDoc.finishPage(newPage)
+                            val (w, h, bitmap) = renderPageSafely(renderer.openPage(i))
+                            try {
+                                totalMergedPages++
+                                val pageInfo = PdfDocument.PageInfo.Builder(w, h, totalMergedPages).create()
+                                val newPage = newDoc.startPage(pageInfo)
+                                newPage.canvas.drawColor(Color.WHITE)
+                                newPage.canvas.drawBitmap(bitmap, null, Rect(0, 0, w, h), null)
+                                newDoc.finishPage(newPage)
+                            } finally {
+                                bitmap.recycle()
+                            }
                         }
 
                         if (insertSeparators && index < totalFiles - 1) {
@@ -300,33 +322,26 @@ object PdfExportEngine {
                 return@withContext false
             }
 
+            // Pre-group annotations by page index once: O(P + A) instead of O(P * A)
+            val annotationsByPage = annotations.groupBy { it.pageIndex }
+
             for (pageIdx in 0 until pageCount) {
-                val page = renderer.openPage(pageIdx)
-                val width = page.width
-                val height = page.height
-
-                // Render background page cleanly with white backing and OOM-safe scale
-                val scale = if (maxOf(width, height) > 1600) 1 else 2
-                val pageBitmap = Bitmap.createBitmap(width * scale, height * scale, Bitmap.Config.ARGB_8888)
-                try {
-                    pageBitmap.eraseColor(Color.WHITE)
-                    page.render(pageBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                } finally {
-                    try { page.close() } catch (_: Exception) {}
-                }
-
+                val (width, height, pageBitmap) = renderPageSafely(renderer.openPage(pageIdx))
                 val pageInfo = PdfDocument.PageInfo.Builder(width, height, pageIdx + 1).create()
                 val docPage = newDoc.startPage(pageInfo)
                 val canvas = docPage.canvas
                 canvas.drawColor(Color.WHITE)
 
-                // Draw base page
-                canvas.drawBitmap(pageBitmap, null, Rect(0, 0, width, height), null)
-                pageBitmap.recycle()
+                try {
+                    canvas.drawBitmap(pageBitmap, null, Rect(0, 0, width, height), null)
+                } finally {
+                    pageBitmap.recycle()
+                }
 
-                // Draw annotations for this page
-                val pageAnnotations = annotations.filter { it.pageIndex == pageIdx }
-                drawAnnotationsOnCanvas(canvas, pageAnnotations, width.toFloat(), height.toFloat())
+                val pageAnnotations = annotationsByPage[pageIdx].orEmpty()
+                if (pageAnnotations.isNotEmpty()) {
+                    drawAnnotationsOnCanvas(canvas, pageAnnotations, width.toFloat(), height.toFloat())
+                }
 
                 newDoc.finishPage(docPage)
             }
@@ -525,16 +540,8 @@ object PdfExportEngine {
                     continue
                 }
                 if (pageIdx < 0 || pageIdx >= renderer.pageCount) continue
-                val page = renderer.openPage(pageIdx)
-                val w = page.width
-                val h = page.height
                 val rotation = ((rawRotation % 360) + 360) % 360
-
-                val scale = if (maxOf(w, h) > 1600) 1 else 2
-                val bitmap = Bitmap.createBitmap(w * scale, h * scale, Bitmap.Config.ARGB_8888)
-                bitmap.eraseColor(Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                page.close()
+                val (w, h, bitmap) = renderPageSafely(renderer.openPage(pageIdx))
 
                 val targetW = if (rotation == 90 || rotation == 270) h else w
                 val targetH = if (rotation == 90 || rotation == 270) w else h
@@ -544,18 +551,20 @@ object PdfExportEngine {
                 val canvas = newPage.canvas
                 canvas.drawColor(Color.WHITE)
 
-                if (rotation != 0) {
-                    canvas.save()
-                    canvas.translate(targetW / 2f, targetH / 2f)
-                    canvas.rotate(rotation.toFloat())
-                    canvas.translate(-w / 2f, -h / 2f)
-                    canvas.drawBitmap(bitmap, null, Rect(0, 0, w, h), null)
-                    canvas.restore()
-                } else {
-                    canvas.drawBitmap(bitmap, null, Rect(0, 0, targetW, targetH), null)
+                try {
+                    if (rotation != 0) {
+                        canvas.save()
+                        canvas.translate(targetW / 2f, targetH / 2f)
+                        canvas.rotate(rotation.toFloat())
+                        canvas.translate(-w / 2f, -h / 2f)
+                        canvas.drawBitmap(bitmap, null, Rect(0, 0, w, h), null)
+                        canvas.restore()
+                    } else {
+                        canvas.drawBitmap(bitmap, null, Rect(0, 0, targetW, targetH), null)
+                    }
+                } finally {
+                    bitmap.recycle()
                 }
-
-                bitmap.recycle()
                 newDoc.finishPage(newPage)
             }
 
@@ -656,32 +665,27 @@ object PdfExportEngine {
                             repRenderer = PdfRenderer(repPfd)
                             val repIdx = slot.replacementPdfPageIndex.coerceIn(0, (repRenderer.pageCount - 1).coerceAtLeast(0))
                             if (repRenderer.pageCount > 0) {
-                                val repPage = repRenderer.openPage(repIdx)
-                                val w = repPage.width
-                                val h = repPage.height
-                                val scale = if (maxOf(w, h) > 1600) 1 else 2
-                                val bmp = Bitmap.createBitmap(w * scale, h * scale, Bitmap.Config.ARGB_8888)
-                                bmp.eraseColor(Color.WHITE)
-                                repPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                                repPage.close()
-
+                                val (w, h, bmp) = renderPageSafely(repRenderer.openPage(repIdx))
                                 val targetW = if (rotation == 90 || rotation == 270) h else w
                                 val targetH = if (rotation == 90 || rotation == 270) w else h
                                 val pageInfo = PdfDocument.PageInfo.Builder(targetW, targetH, newPageNum++).create()
                                 val newPage = newDoc.startPage(pageInfo)
                                 val canvas = newPage.canvas
                                 canvas.drawColor(Color.WHITE)
-                                if (rotation != 0) {
-                                    canvas.save()
-                                    canvas.translate(targetW / 2f, targetH / 2f)
-                                    canvas.rotate(rotation.toFloat())
-                                    canvas.translate(-w / 2f, -h / 2f)
-                                    canvas.drawBitmap(bmp, null, Rect(0, 0, w, h), null)
-                                    canvas.restore()
-                                } else {
-                                    canvas.drawBitmap(bmp, null, Rect(0, 0, targetW, targetH), null)
+                                try {
+                                    if (rotation != 0) {
+                                        canvas.save()
+                                        canvas.translate(targetW / 2f, targetH / 2f)
+                                        canvas.rotate(rotation.toFloat())
+                                        canvas.translate(-w / 2f, -h / 2f)
+                                        canvas.drawBitmap(bmp, null, Rect(0, 0, w, h), null)
+                                        canvas.restore()
+                                    } else {
+                                        canvas.drawBitmap(bmp, null, Rect(0, 0, targetW, targetH), null)
+                                    }
+                                } finally {
+                                    bmp.recycle()
                                 }
-                                bmp.recycle()
                                 newDoc.finishPage(newPage)
                                 continue
                             }
@@ -730,14 +734,7 @@ object PdfExportEngine {
 
                 // Case 4: Standard Page from source PDF
                 if (slot.originalIndex !in 0 until renderer.pageCount) continue
-                val page = renderer.openPage(slot.originalIndex)
-                val w = page.width
-                val h = page.height
-                val scale = if (maxOf(w, h) > 1600) 1 else 2
-                val bitmap = Bitmap.createBitmap(w * scale, h * scale, Bitmap.Config.ARGB_8888)
-                bitmap.eraseColor(Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                page.close()
+                val (w, h, bitmap) = renderPageSafely(renderer.openPage(slot.originalIndex))
 
                 val targetW = if (rotation == 90 || rotation == 270) h else w
                 val targetH = if (rotation == 90 || rotation == 270) w else h
@@ -747,17 +744,20 @@ object PdfExportEngine {
                 val canvas = newPage.canvas
                 canvas.drawColor(Color.WHITE)
 
-                if (rotation != 0) {
-                    canvas.save()
-                    canvas.translate(targetW / 2f, targetH / 2f)
-                    canvas.rotate(rotation.toFloat())
-                    canvas.translate(-w / 2f, -h / 2f)
-                    canvas.drawBitmap(bitmap, null, Rect(0, 0, w, h), null)
-                    canvas.restore()
-                } else {
-                    canvas.drawBitmap(bitmap, null, Rect(0, 0, targetW, targetH), null)
+                try {
+                    if (rotation != 0) {
+                        canvas.save()
+                        canvas.translate(targetW / 2f, targetH / 2f)
+                        canvas.rotate(rotation.toFloat())
+                        canvas.translate(-w / 2f, -h / 2f)
+                        canvas.drawBitmap(bitmap, null, Rect(0, 0, w, h), null)
+                        canvas.restore()
+                    } else {
+                        canvas.drawBitmap(bitmap, null, Rect(0, 0, targetW, targetH), null)
+                    }
+                } finally {
+                    bitmap.recycle()
                 }
-                bitmap.recycle()
                 newDoc.finishPage(newPage)
             }
 

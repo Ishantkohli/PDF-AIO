@@ -123,6 +123,9 @@ fun PdfDiffScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            previewBitmapA?.let { if (!it.isRecycled) it.recycle() }
+            previewBitmapB?.let { if (!it.isRecycled) it.recycle() }
+            pixelDiffOverlay?.first?.let { if (!it.isRecycled) it.recycle() }
             dataDocA?.cachedPdfFile?.delete()
             dataDocB?.cachedPdfFile?.delete()
         }

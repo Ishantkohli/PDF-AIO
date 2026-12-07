@@ -46,7 +46,6 @@ fun UpdateOverlayHost(
     val showUpdateDialog by viewModel.showUpdateDialog.collectAsStateWithLifecycle()
     val showProgressCard by viewModel.showProgressCard.collectAsStateWithLifecycle()
     val showReadyDialog by viewModel.showReadyDialog.collectAsStateWithLifecycle()
-    val showSettingsDialog by viewModel.showSettingsDialog.collectAsStateWithLifecycle()
 
     // 1. New Update Available Popup
     if (showUpdateDialog && updateState is UpdateState.UpdateAvailable) {
@@ -77,15 +76,8 @@ fun UpdateOverlayHost(
         )
     }
 
-    // 4. Update Settings / Custom Repository Dialog
-    if (showSettingsDialog) {
-        UpdateSettingsDialog(
-            currentOwner = UpdateManager.getGithubOwner(context),
-            currentRepo = UpdateManager.getGithubRepo(context),
-            onSave = { owner, repo -> viewModel.saveRepoSettings(context, owner, repo) },
-            onDismiss = { viewModel.dismissSettingsDialog() }
-        )
-    }
+    // Update repository settings dialog intentionally removed from runtime UI
+    // so users always receive official updates from ishantkohli/PDF-AIO.
 }
 
 /**

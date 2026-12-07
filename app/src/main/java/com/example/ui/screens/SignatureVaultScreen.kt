@@ -115,7 +115,7 @@ fun SignatureVaultScreen(viewModel: PdfViewModel) {
                     // Target Document Picker
                     Text(text = "Target PDF Document:", color = AdfTextSecondary, fontSize = 12.sp)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(documents) { doc ->
+                        items(documents, key = { it.id }) { doc ->
                             val isSel = doc.id == selectedDocId
                             Surface(
                                 shape = RoundedCornerShape(8.dp),

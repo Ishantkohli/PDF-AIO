@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -45,7 +46,6 @@ import java.io.File
 import java.io.FileOutputStream
 
 enum class AppScreen {
-    BOOTUP_SHOWCASE,
     HOME,
     SCANNER,
     CONVERSION_HUB,
@@ -1026,42 +1026,56 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun renderPage(pageIndex: Int) {
-        viewModelScope.launch {
-            val manager = rendererManager ?: return@launch
-            if (pageIndex < 0 || pageIndex >= manager.pageCount) return@launch
-            if (_pageBitmaps.value.containsKey(pageIndex)) return@launch
+    private val inFlightRenderPages = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+    private var highResRenderJob: kotlinx.coroutines.Job? = null
+    private var progressSaveJob: kotlinx.coroutines.Job? = null
 
-            val bmp = manager.renderPage(pageIndex, densityDpi = 2)
-            if (bmp != null) {
-                val updated = _pageBitmaps.value.toMutableMap()
-                updated[pageIndex] = bmp
-                // Bound active bitmap memory footprint for worldwide low-RAM phones (Oppo, Realme, Samsung A-series)
-                val maxActiveBitmaps = if (manager.isLowMemoryDevice) 8 else 18
-                if (updated.size > maxActiveBitmaps) {
+    fun renderPage(pageIndex: Int) {
+        val manager = rendererManager ?: return
+        if (pageIndex < 0 || pageIndex >= manager.pageCount) return
+        if (_pageBitmaps.value.containsKey(pageIndex)) return
+        if (!inFlightRenderPages.add(pageIndex)) return
+
+        viewModelScope.launch {
+            try {
+                val activeManager = rendererManager ?: return@launch
+                if (activeManager !== manager) return@launch
+                val bmp = activeManager.renderPage(pageIndex, densityDpi = 2)
+                if (bmp != null && rendererManager === activeManager) {
+                    val maxActiveBitmaps = if (activeManager.isLowMemoryDevice) 8 else 18
                     val current = _currentPage.value
-                    val keysToEvict = updated.keys.sortedByDescending { kotlin.math.abs(it - current) }
-                    for (k in keysToEvict.take(updated.size - maxActiveBitmaps)) {
-                        updated.remove(k)
+                    _pageBitmaps.update { existing ->
+                        val updated = existing.toMutableMap()
+                        updated[pageIndex] = bmp
+                        // Bound active bitmap memory footprint for low-RAM devices
+                        if (updated.size > maxActiveBitmaps) {
+                            val keysToEvict = updated.keys.sortedByDescending { kotlin.math.abs(it - current) }
+                            for (k in keysToEvict.take(updated.size - maxActiveBitmaps)) {
+                                updated.remove(k)
+                            }
+                        }
+                        updated
                     }
                 }
-                _pageBitmaps.value = updated
+            } finally {
+                inFlightRenderPages.remove(pageIndex)
             }
         }
     }
 
     fun renderPageHighRes(pageIndex: Int, zoomScale: Float) {
-        viewModelScope.launch {
+        highResRenderJob?.cancel()
+        highResRenderJob = viewModelScope.launch {
             val manager = rendererManager ?: return@launch
             if (pageIndex < 0 || pageIndex >= manager.pageCount) return@launch
             if (!_is4KUltraClarityEnabled.value) return@launch
 
             val targetDpi = (zoomScale * 2.2f).toInt().coerceIn(3, 5)
             val bmp = manager.renderPage(pageIndex, densityDpi = targetDpi, autoSharpen4K = true)
-            if (bmp != null) {
-                val updated = _pageBitmaps.value.toMutableMap()
-                updated[pageIndex] = bmp
-                _pageBitmaps.value = updated
+            if (bmp != null && rendererManager === manager) {
+                _pageBitmaps.update { existing ->
+                    existing.toMutableMap().apply { put(pageIndex, bmp) }
+                }
                 _is4KActive.value = true
             }
         }
@@ -1078,7 +1092,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
         val doc = _currentDocument.value
         if (doc != null) {
-            viewModelScope.launch(Dispatchers.IO) {
+            progressSaveJob?.cancel()
+            progressSaveJob = viewModelScope.launch(Dispatchers.IO) {
+                kotlinx.coroutines.delay(350L)
                 dao.updateProgress(doc.id, clamped)
             }
         }
@@ -1125,19 +1141,117 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deleteDocument(doc: DocumentEntity) {
+    fun deleteDocument(
+        doc: DocumentEntity,
+        onResult: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
             if (_currentDocument.value?.id == doc.id) {
                 clearActiveDocumentSession()
             }
+            var storageError: String? = null
+            if (!doc.isSample) {
+                try {
+                    val f = File(doc.filePath)
+                    if (f.exists()) {
+                        f.delete()
+                    }
+                } catch (se: SecurityException) {
+                    storageError = se.localizedMessage
+                } catch (_: Exception) {}
+            }
             dao.clearAllAnnotationsForDoc(doc.id)
             dao.deleteDocument(doc)
-            try {
-                val f = File(doc.filePath)
-                if (f.exists() && !doc.isSample) {
-                    f.delete()
+            _deviceFiles.update { list ->
+                list.filterNot { item ->
+                    (doc.filePath.isNotBlank() && item.path.equals(doc.filePath, ignoreCase = true)) ||
+                        item.uri.toString() == doc.uriString ||
+                        (doc.sourceUri.isNotBlank() && item.uri.toString() == doc.sourceUri)
                 }
-            } catch (_: Exception) {}
+            }
+            val msg = if (storageError != null) {
+                "Removed \"${doc.title}\" from library (device file requires Files app to delete)."
+            } else {
+                "Deleted \"${doc.title}\""
+            }
+            withContext(Dispatchers.Main) {
+                _statusMessage.value = msg
+                onResult(true, msg)
+            }
+        }
+    }
+
+    fun deleteDeviceFile(
+        fileItem: com.example.data.local.DeviceFileItem,
+        onResult: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val uriStr = fileItem.uri.toString()
+            val matchingDoc = documents.value.firstOrNull { doc ->
+                (fileItem.path.isNotBlank() && doc.filePath.equals(fileItem.path, ignoreCase = true)) ||
+                    doc.uriString == uriStr ||
+                    (doc.sourceUri.isNotBlank() && doc.sourceUri == uriStr)
+            }
+            if (matchingDoc != null && _currentDocument.value?.id == matchingDoc.id) {
+                clearActiveDocumentSession()
+            }
+
+            var deleted = false
+            var permissionBlocked = false
+
+            if (fileItem.path.isNotBlank()) {
+                try {
+                    val f = File(fileItem.path)
+                    if (!f.exists()) {
+                        deleted = true
+                    } else if (f.delete() || !f.exists()) {
+                        deleted = true
+                    }
+                } catch (_: SecurityException) {
+                    permissionBlocked = true
+                } catch (_: Exception) {}
+            }
+
+            if (!deleted && fileItem.uri.scheme.equals("content", ignoreCase = true)) {
+                try {
+                    deleted = if (DocumentsContract.isDocumentUri(context, fileItem.uri)) {
+                        DocumentsContract.deleteDocument(context.contentResolver, fileItem.uri)
+                    } else {
+                        context.contentResolver.delete(fileItem.uri, null, null) > 0
+                    }
+                } catch (_: SecurityException) {
+                    permissionBlocked = true
+                } catch (_: Exception) {}
+            }
+
+            if (deleted) {
+                if (matchingDoc != null) {
+                    dao.clearAllAnnotationsForDoc(matchingDoc.id)
+                    dao.deleteDocument(matchingDoc)
+                }
+                _deviceFiles.update { list ->
+                    list.filterNot { item ->
+                        item.uri == fileItem.uri ||
+                            (fileItem.path.isNotBlank() && item.path.equals(fileItem.path, ignoreCase = true))
+                    }
+                }
+                val msg = "Deleted \"${fileItem.title}\""
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = msg
+                    onResult(true, msg)
+                }
+            } else {
+                val msg = if (permissionBlocked) {
+                    "Android blocked deleting \"${fileItem.title}\". Grant All Files Access or delete it from your Files app."
+                } else {
+                    "Could not delete \"${fileItem.title}\". File may be on read-only storage."
+                }
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = msg
+                    onResult(false, msg)
+                }
+            }
         }
     }
 
@@ -1459,13 +1573,18 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- 4-Option Share Rebuild ---
+    // --- 5-Option Share Subsystem ---
     fun prepareShare(
         option: ShareCoordinator.ShareOption,
         customPdfName: String? = null,
         onResult: (Result<ShareCoordinator.PreparedShare>) -> Unit
     ) {
-        val doc = _currentDocument.value ?: return
+        val doc = _currentDocument.value
+        if (doc == null) {
+            onResult(Result.failure(IllegalStateException("No document is currently open to share.")))
+            return
+        }
+        val pageIdx = _currentPage.value
         viewModelScope.launch {
             val res = ShareCoordinator.prepareShare(
                 context = getApplication(),
@@ -1473,8 +1592,51 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 option = option,
                 annotations = _currentAnnotations.value,
                 activeWatermark = _activeWatermark.value,
-                customPdfName = customPdfName
+                customPdfName = customPdfName,
+                pageIndex = pageIdx
             )
+            onResult(res)
+        }
+    }
+
+    fun prepareShareForUnifiedDoc(
+        doc: DocumentEntity?,
+        deviceFile: com.example.data.local.DeviceFileItem?,
+        option: ShareCoordinator.ShareOption,
+        customName: String? = null,
+        onResult: (Result<ShareCoordinator.PreparedShare>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val context = getApplication<Application>()
+            val res = when {
+                doc != null -> {
+                    val savedAnnotations = withContext(Dispatchers.IO) {
+                        dao.getAllAnnotationsForDoc(doc.id)
+                    }
+                    ShareCoordinator.prepareShare(
+                        context = context,
+                        doc = doc,
+                        option = option,
+                        annotations = savedAnnotations,
+                        activeWatermark = if (_currentDocument.value?.id == doc.id) _activeWatermark.value else null,
+                        customPdfName = customName,
+                        pageIndex = doc.lastReadPage.coerceAtLeast(0)
+                    )
+                }
+                deviceFile != null -> {
+                    ShareCoordinator.prepareShareForFile(
+                        context = context,
+                        filePath = deviceFile.path,
+                        uriCandidates = listOf(deviceFile.uri.toString()),
+                        displayTitle = deviceFile.title,
+                        isPdf = deviceFile.fileType == com.example.data.local.DeviceFileType.PDF,
+                        option = option,
+                        customName = customName,
+                        pageIndex = 0
+                    )
+                }
+                else -> Result.failure(IllegalStateException("No document selected to share."))
+            }
             onResult(res)
         }
     }
@@ -2649,6 +2811,175 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     _statusMessage.value = err.localizedMessage ?: "Encryption failed."
                     onDone(Result.failure(err))
                 }
+            }
+        }
+    }
+
+    fun protectUnifiedPdfWithPassword(
+        doc: DocumentEntity?,
+        deviceFile: com.example.data.local.DeviceFileItem?,
+        userPassword: String,
+        replaceOriginal: Boolean,
+        allowPrinting: Boolean,
+        allowCopying: Boolean,
+        onDone: (Result<DocumentEntity>) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            if (userPassword.isBlank()) {
+                withContext(Dispatchers.Main) {
+                    onDone(Result.failure(IllegalArgumentException("Password cannot be empty.")))
+                }
+                return@launch
+            }
+
+            val rawTitle = (doc?.title ?: deviceFile?.title ?: "Document")
+                .trim()
+                .let { if (it.endsWith(".pdf", ignoreCase = true)) it.dropLast(4) else it }
+                .ifBlank { "Document" }
+            val rawPath = doc?.filePath?.takeIf { it.isNotBlank() } ?: deviceFile?.path.orEmpty()
+            val directFile = rawPath.takeIf { it.isNotBlank() }?.let { File(it) }
+            var tempSource: File? = null
+
+            val sourceFile: File? = if (directFile != null && directFile.exists() && directFile.length() > 0L && directFile.canRead()) {
+                directFile
+            } else {
+                val uriList = listOfNotNull(
+                    doc?.uriString?.takeIf { it.isNotBlank() },
+                    doc?.sourceUri?.takeIf { it.isNotBlank() },
+                    deviceFile?.uri?.toString()?.takeIf { it.isNotBlank() }
+                )
+                var copied: File? = null
+                val candidate = File(context.cacheDir, "pwd_src_${System.currentTimeMillis()}.pdf")
+                for (rawUri in uriList) {
+                    try {
+                        val u = Uri.parse(rawUri)
+                        context.contentResolver.openInputStream(u)?.use { input ->
+                            FileOutputStream(candidate).use { out -> input.copyTo(out) }
+                        }
+                        if (candidate.exists() && candidate.length() > 0L) {
+                            copied = candidate
+                            break
+                        }
+                    } catch (_: Exception) {
+                        candidate.delete()
+                    }
+                }
+                tempSource = copied
+                copied
+            }
+
+            if (sourceFile == null || !sourceFile.exists() || sourceFile.length() == 0L) {
+                val err = IllegalStateException("Could not read the source PDF file.")
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = err.message
+                    onDone(Result.failure(err))
+                }
+                return@launch
+            }
+
+            val tempEncrypted = File(context.cacheDir, "pwd_out_${System.currentTimeMillis()}.pdf")
+            try {
+                val permissions = PdfSecurityEngine.PermissionOptions(
+                    allowPrinting = allowPrinting,
+                    allowPrintingFaithful = allowPrinting,
+                    allowCopying = allowCopying,
+                    keyLengthBits = 256
+                )
+                val encRes = PdfSecurityEngine.encryptPdf(
+                    context = context,
+                    sourceFile = sourceFile,
+                    outputFile = tempEncrypted,
+                    userPassword = userPassword,
+                    ownerPassword = userPassword,
+                    permissions = permissions
+                )
+                if (encRes.isFailure) {
+                    val err = encRes.exceptionOrNull() ?: IllegalStateException("Failed to encrypt PDF.")
+                    withContext(Dispatchers.Main) {
+                        _statusMessage.value = err.localizedMessage ?: "Failed to encrypt PDF."
+                        onDone(Result.failure(err))
+                    }
+                    return@launch
+                }
+
+                val canOverwrite = replaceOriginal &&
+                    doc?.isSample != true &&
+                    directFile != null &&
+                    directFile.exists() &&
+                    directFile.canWrite()
+
+                if (canOverwrite && directFile != null) {
+                    try {
+                        tempEncrypted.inputStream().use { input ->
+                            FileOutputStream(directFile, false).use { output -> input.copyTo(output) }
+                        }
+                        val updatedDoc = if (doc != null) {
+                            val updated = doc.copy(
+                                fileSizeBytes = directFile.length(),
+                                lastOpenedTimestamp = System.currentTimeMillis()
+                            )
+                            dao.updateDocument(updated)
+                            if (_currentDocument.value?.id == doc.id) {
+                                clearActiveDocumentSession()
+                            }
+                            updated
+                        } else {
+                            val pages = runCatching { countPdfPagesSafely(directFile) }.getOrDefault(0)
+                            val inserted = DocumentEntity(
+                                uriString = Uri.fromFile(directFile).toString(),
+                                title = directFile.nameWithoutExtension,
+                                filePath = directFile.absolutePath,
+                                pageCount = pages,
+                                fileSizeBytes = directFile.length(),
+                                lastOpenedTimestamp = System.currentTimeMillis()
+                            )
+                            inserted.copy(id = dao.insertDocument(inserted))
+                        }
+                        withContext(Dispatchers.Main) {
+                            _statusMessage.value = "Password set (AES-256) on \"${updatedDoc.title}.pdf\""
+                            onDone(Result.success(updatedDoc))
+                        }
+                        return@launch
+                    } catch (_: Exception) {
+                        // Fall through safely to creating a protected copy
+                    }
+                }
+
+                val secDir = File(context.filesDir, "secured_pdfs").apply { if (!exists()) mkdirs() }
+                val cleanBase = StorageRenameCoordinator.sanitizeForStorageFileName(rawTitle, fallback = "Document")
+                var outFile = File(secDir, "${cleanBase}_protected.pdf")
+                var suffix = 1
+                while (outFile.exists()) {
+                    outFile = File(secDir, "${cleanBase}_protected_$suffix.pdf")
+                    suffix++
+                }
+                tempEncrypted.inputStream().use { input ->
+                    FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                }
+                val pages = runCatching { countPdfPagesSafely(outFile) }.getOrDefault(doc?.pageCount ?: 0)
+                val newDoc = DocumentEntity(
+                    uriString = Uri.fromFile(outFile).toString(),
+                    title = outFile.nameWithoutExtension,
+                    filePath = outFile.absolutePath,
+                    pageCount = pages,
+                    fileSizeBytes = outFile.length(),
+                    lastOpenedTimestamp = System.currentTimeMillis()
+                )
+                val id = dao.insertDocument(newDoc)
+                val saved = newDoc.copy(id = id)
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = "Password-protected PDF saved: ${saved.title}.pdf"
+                    onDone(Result.success(saved))
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    _statusMessage.value = e.localizedMessage ?: "Failed to set password on PDF."
+                    onDone(Result.failure(e))
+                }
+            } finally {
+                tempEncrypted.delete()
+                tempSource?.delete()
             }
         }
     }

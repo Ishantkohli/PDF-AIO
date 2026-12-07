@@ -42,6 +42,14 @@ enum class DeviceFileType {
 object DeviceDocumentScanner {
     private const val TAG = "DeviceDocumentScanner"
 
+    // Non-document media/cache folder names skipped during deep recursive walk
+    // (MediaStore queries still index any PDF/TXT stored anywhere on the device).
+    private val SKIP_DIR_NAMES = setOf(
+        "dcim", "pictures", "movies", "music", "ringtones", "alarms",
+        "notifications", "podcasts", "audiobooks", "recordings",
+        "cache", "thumbnails", "lost.dir", "code_cache", "shared_prefs", "databases"
+    )
+
     /**
      * Checks if the app has permission to scan the entire device storage,
      * or if the user has already granted permanent/one-time access.
@@ -146,6 +154,7 @@ object DeviceDocumentScanner {
     suspend fun scanDeviceDocuments(context: Context): List<DeviceFileItem> = withContext(Dispatchers.IO) {
         val resultList = mutableListOf<DeviceFileItem>()
         val visitedKeys = HashSet<String>()
+        val visitedDirs = HashSet<String>()
 
         val hasFullPerm = hasStoragePermission(context)
 
@@ -155,7 +164,7 @@ object DeviceDocumentScanner {
                 // A. Primary Internal Storage Root (e.g. /storage/emulated/0, /sdcard)
                 val primaryStorage = Environment.getExternalStorageDirectory()
                 if (primaryStorage != null && primaryStorage.exists() && primaryStorage.canRead()) {
-                    scanDirectoryRecursively(primaryStorage, resultList, visitedKeys, maxDepth = 6)
+                    scanDirectoryRecursively(primaryStorage, resultList, visitedKeys, visitedDirs, maxDepth = 6)
                 }
 
                 // B. External SD Cards & Secondary Storage Volumes under /storage
@@ -164,7 +173,7 @@ object DeviceDocumentScanner {
                     val volumes = storageRoot.listFiles() ?: emptyArray()
                     for (vol in volumes) {
                         if (vol.isDirectory && vol.name != "emulated" && vol.name != "self" && !vol.name.startsWith(".")) {
-                            scanDirectoryRecursively(vol, resultList, visitedKeys, maxDepth = 6)
+                            scanDirectoryRecursively(vol, resultList, visitedKeys, visitedDirs, maxDepth = 6)
                         }
                     }
                 }
@@ -174,6 +183,7 @@ object DeviceDocumentScanner {
         }
 
         // 2. Specific Public and App directories (Downloads, Documents, WhatsApp, Telegram)
+        // Directories already traversed in step 1 are skipped in O(1) via visitedDirs.
         val targetedDirs = listOfNotNull(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
@@ -193,7 +203,7 @@ object DeviceDocumentScanner {
         for (dir in targetedDirs) {
             try {
                 if (dir.exists() && dir.canRead()) {
-                    scanDirectoryRecursively(dir, resultList, visitedKeys, maxDepth = 4)
+                    scanDirectoryRecursively(dir, resultList, visitedKeys, visitedDirs, maxDepth = 4, skipMediaFolders = false)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Targeted dir scan failed: ${e.message}")
@@ -218,31 +228,42 @@ object DeviceDocumentScanner {
             }
         }
 
-        // Sort descending by last modified date, distinct by canonical storage location
-        resultList.distinctBy { dedupKey(it.path, it.uri) }
-            .sortedByDescending { it.dateModified }
+        // Sort descending by last modified date (visitedKeys already enforces canonical uniqueness)
+        resultList.sortByDescending { it.dateModified }
+        resultList
     }
 
     private fun scanDirectoryRecursively(
         dir: File,
         resultList: MutableList<DeviceFileItem>,
         visitedKeys: HashSet<String>,
-        maxDepth: Int
+        visitedDirs: HashSet<String>,
+        maxDepth: Int,
+        skipMediaFolders: Boolean = true
     ) {
         if (maxDepth < 0 || !dir.exists() || !dir.canRead()) return
+        val dirName = dir.name
         val pathStr = dir.absolutePath
         // Skip hidden folders and system-restricted app private folders to avoid security exceptions
-        if (dir.name.startsWith(".") || pathStr.contains("/Android/data") || pathStr.contains("/Android/obb")) {
+        if (dirName.startsWith(".") || pathStr.contains("/Android/data") || pathStr.contains("/Android/obb")) {
             return
         }
+        if (skipMediaFolders && dirName.lowercase() in SKIP_DIR_NAMES) {
+            return
+        }
+
+        // Never walk the same canonical directory twice (handles /sdcard vs /storage/emulated/0 & duplicate targetedDirs)
+        val canonicalDir = runCatching { dir.canonicalPath }.getOrDefault(pathStr).lowercase()
+        if (!visitedDirs.add(canonicalDir)) return
 
         val files = dir.listFiles() ?: return
         for (f in files) {
             if (resultList.size >= 12000) return // Safety ceiling
 
             if (f.isDirectory) {
-                if (!f.name.startsWith(".")) {
-                    scanDirectoryRecursively(f, resultList, visitedKeys, maxDepth - 1)
+                val childName = f.name
+                if (!childName.startsWith(".") && (!skipMediaFolders || childName.lowercase() !in SKIP_DIR_NAMES)) {
+                    scanDirectoryRecursively(f, resultList, visitedKeys, visitedDirs, maxDepth - 1, skipMediaFolders)
                 }
             } else if (f.isFile && f.length() > 0) {
                 val name = f.name

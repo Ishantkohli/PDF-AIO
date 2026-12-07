@@ -52,7 +52,11 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
                 _userMessage.value = "Checking GitHub for PDF (AIO) updates..."
             }
 
-            val result = UpdateManager.checkForUpdates(context)
+            val result = UpdateManager.checkForUpdates(
+                context = context,
+                customOwner = UpdateManager.DEFAULT_GITHUB_OWNER,
+                customRepo = UpdateManager.DEFAULT_GITHUB_REPO
+            )
             result.onSuccess { releaseInfo ->
                 if (releaseInfo != null) {
                     _updateState.value = UpdateState.UpdateAvailable(releaseInfo)
@@ -197,7 +201,8 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openSettingsDialog() {
-        _showSettingsDialog.value = true
+        // Locked to the official PDF (AIO) repository so users always receive updates.
+        _showSettingsDialog.value = false
     }
 
     fun dismissSettingsDialog() {
@@ -205,15 +210,13 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun saveRepoSettings(context: Context, owner: String, repo: String) {
-        val cleanOwner = owner.trim()
-        val cleanRepo = repo.trim()
-        if (!UpdateManager.setGithubRepo(context, cleanOwner, cleanRepo)) {
-            _userMessage.value = "Invalid GitHub owner or repository name (use letters, numbers, '.', '_' or '-')."
-            return
-        }
+        // Repository configuration is locked to the official release feed.
         _showSettingsDialog.value = false
-        _userMessage.value = "Repository updated to $cleanOwner/$cleanRepo"
-        checkForUpdates(context, manual = true)
+        UpdateManager.setGithubRepo(
+            context,
+            UpdateManager.DEFAULT_GITHUB_OWNER,
+            UpdateManager.DEFAULT_GITHUB_REPO
+        )
     }
 
     fun clearUserMessage() {

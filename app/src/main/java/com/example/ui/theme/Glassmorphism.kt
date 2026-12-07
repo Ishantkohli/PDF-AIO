@@ -1,16 +1,21 @@
 package com.example.ui.theme
 
-import androidx.compose.animation.core.*
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.runtime.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -51,104 +56,65 @@ val LiquidGlassActiveBorder = Brush.linearGradient(
     )
 )
 
+private val DeepLiquidAbyss = Color(0xFF050814)
+private val Orb1Colors = listOf(Color(0x3600E5FF), Color(0x160284C7), Color(0x00050814))
+private val Orb2Colors = listOf(Color(0x2C818CF8), Color(0x146366F1), Color(0x00050814))
+private val Orb3Colors = listOf(Color(0x20EC4899), Color(0x0C3B82F6), Color(0x00050814))
+
 /**
- * Animated Ambient Liquid Fluid Mesh Background
- * Draws glowing, organic fluid orbs slowly breathing in the background
+ * Hardware-Cached Ambient Liquid Mesh Background.
+ * Uses drawWithCache so radial gradient shaders are allocated once per size change,
+ * eliminating per-frame GPU shader rebuilds and recomposition jank during scrolling.
  */
 @Composable
 fun LiquidGlassBackground(
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "LiquidGlassFluid")
-    val phase1 by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(22000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "phase1"
-    )
-    val phase2 by infiniteTransition.animateFloat(
-        initialValue = 360f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(28000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "phase2"
-    )
-
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF050814)) // Deep liquid abyss
+            .background(DeepLiquidAbyss)
     ) {
-        // Fluid GPU Canvas drawing soft ambient glowing fluid spheres (purely decorative)
-        Canvas(modifier = Modifier.fillMaxSize().clearAndSetSemantics {}) {
-            val width = size.width
-            val height = size.height
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clearAndSetSemantics {}
+                .drawWithCache {
+                    val width = size.width
+                    val height = size.height
 
-            // Orb 1: Cyan / Electric Blue liquid blob top-left
-            val rad1 = width * 0.55f
-            val rad1Rad = Math.toRadians(phase1.toDouble())
-            val orb1X = width * 0.25f + Math.sin(rad1Rad).toFloat() * 50f
-            val orb1Y = height * 0.2f + Math.cos(rad1Rad).toFloat() * 50f
+                    val orb1Center = Offset(width * 0.25f, height * 0.20f)
+                    val orb1Radius = (width * 0.55f).coerceAtLeast(1f)
+                    val orb1Brush = Brush.radialGradient(
+                        colors = Orb1Colors,
+                        center = orb1Center,
+                        radius = orb1Radius
+                    )
 
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color(0x3A00E5FF),
-                        Color(0x180284C7),
-                        Color(0x00050814)
-                    ),
-                    center = Offset(orb1X, orb1Y),
-                    radius = rad1
-                ),
-                center = Offset(orb1X, orb1Y),
-                radius = rad1
-            )
+                    val orb2Center = Offset(width * 0.76f, height * 0.54f)
+                    val orb2Radius = (width * 0.62f).coerceAtLeast(1f)
+                    val orb2Brush = Brush.radialGradient(
+                        colors = Orb2Colors,
+                        center = orb2Center,
+                        radius = orb2Radius
+                    )
 
-            // Orb 2: Glass Violet / Iris liquid blob middle-right
-            val rad2 = width * 0.65f
-            val rad2Rad = Math.toRadians(phase2.toDouble())
-            val orb2X = width * 0.75f + Math.cos(rad2Rad).toFloat() * 70f
-            val orb2Y = height * 0.55f + Math.sin(rad2Rad).toFloat() * 70f
+                    val orb3Center = Offset(width * 0.22f, height * 0.85f)
+                    val orb3Radius = (width * 0.48f).coerceAtLeast(1f)
+                    val orb3Brush = Brush.radialGradient(
+                        colors = Orb3Colors,
+                        center = orb3Center,
+                        radius = orb3Radius
+                    )
 
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color(0x30818CF8),
-                        Color(0x156366F1),
-                        Color(0x00050814)
-                    ),
-                    center = Offset(orb2X, orb2Y),
-                    radius = rad2
-                ),
-                center = Offset(orb2X, orb2Y),
-                radius = rad2
-            )
-
-            // Orb 3: Translucent Coral / Pink liquid accent bottom-left
-            val rad3 = width * 0.50f
-            val orb3X = width * 0.2f + Math.cos(rad1Rad * 0.5).toFloat() * 40f
-            val orb3Y = height * 0.85f + Math.sin(rad1Rad * 0.5).toFloat() * 40f
-
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color(0x22EC4899),
-                        Color(0x0E3B82F6),
-                        Color(0x00050814)
-                    ),
-                    center = Offset(orb3X, orb3Y),
-                    radius = rad3
-                ),
-                center = Offset(orb3X, orb3Y),
-                radius = rad3
-            )
-        }
+                    onDrawBehind {
+                        drawCircle(brush = orb1Brush, center = orb1Center, radius = orb1Radius)
+                        drawCircle(brush = orb2Brush, center = orb2Center, radius = orb2Radius)
+                        drawCircle(brush = orb3Brush, center = orb3Center, radius = orb3Radius)
+                    }
+                }
+        )
 
         // Overlay Content
         content()
@@ -173,11 +139,14 @@ fun GlassCard(
     } else {
         modifier
     }
+    val borderStroke = remember(borderBrush, borderWidth) {
+        BorderStroke(width = borderWidth, brush = borderBrush)
+    }
 
     Card(
         shape = shape,
         colors = CardDefaults.cardColors(containerColor = backgroundColor),
-        border = CardDefaults.outlinedCardBorder().copy(brush = borderBrush, width = borderWidth),
+        border = borderStroke,
         modifier = cardModifier
     ) {
         Column {
@@ -198,10 +167,14 @@ fun GlassSurface(
     borderWidth: Dp = 1.dp,
     content: @Composable () -> Unit
 ) {
+    val borderStroke = remember(borderBrush, borderWidth) {
+        BorderStroke(width = borderWidth, brush = borderBrush)
+    }
+
     Surface(
         shape = shape,
         color = backgroundColor,
-        border = CardDefaults.outlinedCardBorder().copy(brush = borderBrush, width = borderWidth),
+        border = borderStroke,
         modifier = modifier
     ) {
         content()

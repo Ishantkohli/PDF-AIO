@@ -15,6 +15,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import android.app.Activity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -25,8 +27,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Policy
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.fps.DisplayRefreshRateManager
 import com.example.ui.AppScreen
 import com.example.ui.theme.*
@@ -45,13 +47,15 @@ fun CoreSuiteMenuSheet(
     onOpenFpsDialog: () -> Unit,
     onOpenPureViewer: () -> Unit,
     onOpenFile: () -> Unit,
-    onCheckUpdates: (() -> Unit)? = null,
-    onOpenUpdateSettings: (() -> Unit)? = null
+    onCheckUpdates: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val currentRefreshRate by DisplayRefreshRateManager.currentRefreshRate.collectAsState()
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val currentRefreshRate by DisplayRefreshRateManager.currentRefreshRate.collectAsStateWithLifecycle()
+    val preferredRefreshRate by DisplayRefreshRateManager.preferredTargetFps.collectAsStateWithLifecycle()
     var isConversionExpanded by remember { mutableStateOf(false) }
-    val activeThemeStyle by ThemeManager.currentTheme.collectAsState()
+    val activeThemeStyle by ThemeManager.currentTheme.collectAsStateWithLifecycle()
     val isLiquidTheme = activeThemeStyle == AppThemeStyle.LIQUID_GLASS || activeThemeStyle == AppThemeStyle.FROSTED_CRYSTAL
 
     ModalBottomSheet(
@@ -166,7 +170,7 @@ fun CoreSuiteMenuSheet(
                     CoreSuiteCard(
                         tag = "conversion",
                         accentColor = AdfElectricCyan,
-                        icon = { AdfIcon.Conversion(size = 24.dp, isAnimated = true) },
+                        icon = { AdfIcon.Conversion(size = 24.dp, isAnimated = false) },
                         title = "1. Convertion",
                         badge = if (isConversionExpanded) "HIDE" else "SHOW ALL",
                         subtitle = "PDF to Word, Word to PDF, Images to PDF, etc.",
@@ -276,9 +280,9 @@ fun CoreSuiteMenuSheet(
                         accentColor = Color(0xFF10B981),
                         icon = { AdfIcon.FpsSpeed(size = 24.dp) },
                         title = "3. FPS",
-                        badge = "${currentRefreshRate}Hz ACTIVE",
-                        subtitle = "Dynamic refresh rate tuning up to 165Hz with HUD",
-                        actionText = "Open FPS Change Dialog & On-Screen HUD →",
+                        badge = if (preferredRefreshRate == null) "AUTO ${currentRefreshRate} FPS" else "${currentRefreshRate} FPS LOCK",
+                        subtitle = "Auto-tuned 30 / 60 FPS hard lock for lag-free scrolling",
+                        actionText = "Open FPS Lock Dialog & On-Screen HUD →",
                         onAction = {
                             onDismiss()
                             onOpenFpsDialog()
@@ -288,10 +292,14 @@ fun CoreSuiteMenuSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            listOf(60, 90, 120, 144, 165).forEach { rate ->
-                                val isSelected = currentRefreshRate == rate
+                            listOf(
+                                null to "Auto",
+                                DisplayRefreshRateManager.FPS_30 to "30 FPS",
+                                DisplayRefreshRateManager.FPS_60 to "60 FPS"
+                            ).forEach { (rate, label) ->
+                                val isSelected = preferredRefreshRate == rate
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = if (isSelected) Color(0xFF10B981).copy(alpha = 0.25f) else AdfMidnightSurface,
@@ -301,14 +309,22 @@ fun CoreSuiteMenuSheet(
                                     ),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .clickable { DisplayRefreshRateManager.setPreferredRefreshRate(rate) }
+                                        .clickable {
+                                            if (rate == null) {
+                                                if (activity != null) DisplayRefreshRateManager.setAutoOptimalRefreshRate(activity)
+                                                else DisplayRefreshRateManager.setPreferredRefreshRate(null)
+                                            } else {
+                                                if (activity != null) DisplayRefreshRateManager.setTargetRefreshRate(activity, rate)
+                                                else DisplayRefreshRateManager.setPreferredRefreshRate(rate)
+                                            }
+                                        }
                                 ) {
                                     Text(
-                                        text = "${rate}Hz",
+                                        text = label,
                                         color = if (isSelected) Color(0xFF10B981) else AdfTextSecondary,
                                         fontSize = 11.sp,
                                         fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Medium,
-                                        modifier = Modifier.padding(vertical = 6.dp),
+                                        modifier = Modifier.padding(vertical = 8.dp),
                                         textAlign = TextAlign.Center
                                     )
                                 }
@@ -382,24 +398,6 @@ fun CoreSuiteMenuSheet(
                         onAction = {
                             onDismiss()
                             onCheckUpdates?.invoke()
-                        },
-                        headerAction = {
-                            if (onOpenUpdateSettings != null) {
-                                IconButton(
-                                    onClick = {
-                                        onDismiss()
-                                        onOpenUpdateSettings()
-                                    },
-                                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Settings,
-                                        contentDescription = "Update Settings",
-                                        tint = AdfTextSecondary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
                         }
                     )
                 }
@@ -458,45 +456,22 @@ fun CoreSuiteMenuSheet(
 
                 // Quick Actions Footer
                 item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    OutlinedButton(
+                        onClick = {
+                            onDismiss()
+                            onOpenFile()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = CardDefaults.outlinedCardBorder().copy(
+                            brush = Brush.horizontalGradient(listOf(AdfElectricCyan, AdfVibrantBlue))
+                        )
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                onDismiss()
-                                onOpenFile()
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            border = CardDefaults.outlinedCardBorder().copy(
-                                brush = Brush.horizontalGradient(listOf(AdfElectricCyan, AdfVibrantBlue))
-                            )
-                        ) {
-                            AdfIcon.FileOpen(size = 18.dp, primaryColor = AdfElectricCyan, accentColor = AdfVibrantBlue)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Open a File", color = AdfElectricCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                onDismiss()
-                                onNavigate(AppScreen.BOOTUP_SHOWCASE)
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            border = CardDefaults.outlinedCardBorder().copy(
-                                brush = Brush.horizontalGradient(listOf(Color(0xFFD946EF), AdfElectricCyan))
-                            )
-                        ) {
-                            AdfIcon.Crown(size = 18.dp, color = Color(0xFFD946EF))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Replay Bootup", color = Color(0xFFD946EF), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
+                        AdfIcon.FileOpen(size = 18.dp, primaryColor = AdfElectricCyan, accentColor = AdfVibrantBlue)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Open a File", color = AdfElectricCyan, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     }
                     Spacer(modifier = Modifier.height(16.dp))
                 }

@@ -49,7 +49,11 @@ class UpdateFcmService : FirebaseMessagingService() {
 
         // Fallback if a minimal notification/data ping was sent without asset URL
         serviceScope.launch {
-            UpdateManager.checkForUpdates(applicationContext)
+            UpdateManager.checkForUpdates(
+                context = applicationContext,
+                customOwner = UpdateManager.DEFAULT_GITHUB_OWNER,
+                customRepo = UpdateManager.DEFAULT_GITHUB_REPO
+            )
         }
     }
 

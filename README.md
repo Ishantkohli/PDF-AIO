@@ -2,7 +2,7 @@
 
 <img src="https://share.creavite.co/6afaeb45d7ebcdd466ab4285.gif" alt="PDF (AIO) animated banner" width="100%">
 
-# PDF (AIO) — v5.3.0
+# PDF (AIO) — v5.4.0
 
 ### 100% Local, Offline-First Android PDF Reader, Scanner, Editor & Document Suite
 
@@ -34,7 +34,7 @@ You may install and use the official pre-built **PDF (AIO)** application for its
 
 ---
 
-## Key Features (v5.3.0)
+## Key Features (v5.4.0)
 
 - **High-Clarity PDF Reader & Pure Viewer Mode**
   - Text-aware PDF rendering via Android `PdfRenderer` + Apache `PDFBox-Android`.
@@ -67,7 +67,7 @@ You may install and use the official pre-built **PDF (AIO)** application for its
 - **PDF & Office Processing:** Apache PDFBox-Android (Apache-2.0), Android `PdfRenderer`, local OOXML `.docx` & `.txt` engines
 - **Camera & Imaging:** AndroidX CameraX, local pixel/edge processing (`DocumentEdgeDetector`)
 - **Local Persistence:** Room SQLite (`pdf_aio.db`, schema v2, `MIGRATION_1_2`), Android `SharedPreferences`
-- **Build Configuration:** Gradle Kotlin DSL (`minSdk 24`, `targetSdk 36`, `versionCode 530`, `versionName "5.3.0"`)
+- **Build Configuration:** Gradle Kotlin DSL (`minSdk 24`, `targetSdk 36`, `versionCode 540`, `versionName "5.4.0"`)
 
 ---
 

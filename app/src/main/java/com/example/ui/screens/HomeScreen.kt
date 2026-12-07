@@ -2,6 +2,8 @@ package com.example.ui.screens
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.text.format.Formatter
@@ -32,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -49,27 +52,40 @@ import com.example.data.local.DeviceDocumentScanner
 import com.example.data.local.DeviceFileItem
 import com.example.data.local.DeviceFileType
 import com.example.data.local.DocumentEntity
+import com.example.data.pdf.ShareCoordinator
 import com.example.ui.AppScreen
 import com.example.ui.PdfViewModel
 import com.example.ui.components.AdfIcon
 import com.example.ui.components.CoreSuiteMenuSheet
+import com.example.ui.components.DeleteDocumentConfirmDialog
 import com.example.ui.components.PDFViewer
 import com.example.ui.components.PDFViewerDialog
-import com.example.ui.components.QrCameraScannerDialog
 import com.example.ui.components.RefreshRateDialog
+import com.example.ui.components.SetDocumentPasswordDialog
 import com.example.ui.components.ShareAppCard
 import com.example.ui.components.ThemeSelectorDialog
+import com.example.ui.screens.reader.ShareOptionsBottomSheet
 import com.example.ui.theme.*
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val unifiedDocDateFormat = SimpleDateFormat("MMM d, yyyy", Locale.getDefault())
+import androidx.compose.foundation.BorderStroke
+
+private val SelectedCardBorder = BorderStroke(2.dp, Brush.linearGradient(listOf(AdfElectricCyan, AdfVibrantBlue)))
+private val LiquidCardBorder = BorderStroke(1.dp, LiquidGlassBorderGradient)
+private val PdfCardBorder = BorderStroke(1.dp, Brush.linearGradient(listOf(AdfBorderSubtle, AdfCoral.copy(alpha = 0.25f))))
+private val TextCardBorder = BorderStroke(1.dp, Brush.linearGradient(listOf(AdfBorderSubtle, Color(0xFF8B5CF6).copy(alpha = 0.25f))))
+private val DefaultCardBorder = BorderStroke(1.dp, Brush.linearGradient(listOf(AdfBorderSubtle, AdfElectricCyan.copy(alpha = 0.25f))))
+private val CardCornerShape = RoundedCornerShape(16.dp)
+private val DocThumbShape = RoundedCornerShape(12.dp)
+private val BadgeCornerShape = RoundedCornerShape(4.dp)
 
 /**
  * Unified representation of a document for PDF (AIO) home list
  */
+@Immutable
 data class UnifiedDocItem(
     val id: String,
     val title: String,
@@ -83,7 +99,9 @@ data class UnifiedDocItem(
     val isSample: Boolean = false,
     val fileType: DeviceFileType = DeviceFileType.PDF,
     val originalDoc: DocumentEntity? = null,
-    val deviceFile: DeviceFileItem? = null
+    val deviceFile: DeviceFileItem? = null,
+    val formattedSize: String = "",
+    val formattedDate: String = ""
 )
 
 private enum class LibrarySortOption(val label: String) {
@@ -103,7 +121,6 @@ fun HomeScreen(
     val documents by viewModel.documents.collectAsStateWithLifecycle()
     val deviceFiles by viewModel.deviceFiles.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanningDeviceFiles.collectAsStateWithLifecycle()
-    val currentRefreshRate by DisplayRefreshRateManager.currentRefreshRate.collectAsStateWithLifecycle()
     val showFpsHud by viewModel.showFpsHud.collectAsStateWithLifecycle()
     val activeThemeStyle by ThemeManager.currentTheme.collectAsStateWithLifecycle()
     val isLiquidTheme = activeThemeStyle == AppThemeStyle.LIQUID_GLASS || activeThemeStyle == AppThemeStyle.FROSTED_CRYSTAL
@@ -126,10 +143,19 @@ fun HomeScreen(
 
     var showRefreshRateDialog by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
-    var showQrScannerDialog by remember { mutableStateOf(false) }
     var showCoreSuiteMenu by remember { mutableStateOf(false) }
     var showStoragePermissionDialog by remember { mutableStateOf(false) }
     var previewDoc by remember { mutableStateOf<UnifiedDocItem?>(null) }
+
+    // Per-document actions (Delete, Set Password, Share) for both Library and Device Storage items
+    var deleteConfirmDoc by remember { mutableStateOf<UnifiedDocItem?>(null) }
+    var isDeletingDoc by remember { mutableStateOf(false) }
+    var passwordTargetDoc by remember { mutableStateOf<UnifiedDocItem?>(null) }
+    var isEncryptingDoc by remember { mutableStateOf(false) }
+    var passwordErrorMessage by remember { mutableStateOf<String?>(null) }
+    var shareTargetDoc by remember { mutableStateOf<UnifiedDocItem?>(null) }
+    var isPreparingHomeShare by remember { mutableStateOf(false) }
+    var homeShareErrorMessage by remember { mutableStateOf<String?>(null) }
 
     var hasStoragePerm by remember {
         mutableStateOf(DeviceDocumentScanner.hasStoragePermission(context))
@@ -257,14 +283,21 @@ fun HomeScreen(
     }
 
     val unifiedDocs = remember(documents, deviceFiles) {
-        val list = mutableListOf<UnifiedDocItem>()
+        val dateFormatter = SimpleDateFormat("MMM d, yyyy", Locale.getDefault())
+        val list = ArrayList<UnifiedDocItem>(documents.size + deviceFiles.size)
+        val seenTitles = HashSet<String>(documents.size * 2 + 16)
         // DB documents
         documents.forEach { doc ->
+            seenTitles.add(doc.title.lowercase(Locale.ROOT))
+            val fmtSize = if (doc.fileSizeBytes > 0L) Formatter.formatShortFileSize(context, doc.fileSizeBytes) else ""
+            val fmtDate = if (doc.lastOpenedTimestamp > 0L) dateFormatter.format(Date(doc.lastOpenedTimestamp)) else ""
+            val docIsPdf = !doc.filePath.endsWith(".txt", ignoreCase = true) &&
+                !doc.title.endsWith(".txt", ignoreCase = true)
             list.add(
                 UnifiedDocItem(
                     id = "db_${doc.id}",
                     title = doc.title,
-                    isPdf = true,
+                    isPdf = docIsPdf,
                     sizeBytes = doc.fileSizeBytes,
                     dateModified = doc.lastOpenedTimestamp,
                     pageCount = doc.pageCount,
@@ -272,15 +305,18 @@ fun HomeScreen(
                     isPinned = doc.isPinned,
                     folderCategory = doc.folderCategory.ifBlank { "General" },
                     isSample = doc.isSample,
-                    fileType = DeviceFileType.PDF,
-                    originalDoc = doc
+                    fileType = if (docIsPdf) DeviceFileType.PDF else DeviceFileType.TEXT,
+                    originalDoc = doc,
+                    formattedSize = fmtSize,
+                    formattedDate = fmtDate
                 )
             )
         }
-        // Scanned device files (PDF, TXT)
+        // Scanned device files (PDF, TXT) — O(1) dedup via HashSet
         deviceFiles.forEach { file ->
-            val alreadyInDb = list.any { it.title.equals(file.title, ignoreCase = true) }
-            if (!alreadyInDb) {
+            if (seenTitles.add(file.title.lowercase(Locale.ROOT))) {
+                val fmtSize = if (file.sizeBytes > 0L) Formatter.formatShortFileSize(context, file.sizeBytes) else ""
+                val fmtDate = if (file.dateModified > 0L) dateFormatter.format(Date(file.dateModified)) else ""
                 list.add(
                     UnifiedDocItem(
                         id = "dev_${file.id}",
@@ -294,7 +330,9 @@ fun HomeScreen(
                         folderCategory = "Storage",
                         isSample = false,
                         fileType = file.fileType,
-                        deviceFile = file
+                        deviceFile = file,
+                        formattedSize = fmtSize,
+                        formattedDate = fmtDate
                     )
                 )
             }
@@ -305,28 +343,26 @@ fun HomeScreen(
     val filteredDocs = remember(unifiedDocs, searchQuery, selectedFilterTab, selectedCategory, sortOption) {
         val query = searchQuery.trim().lowercase()
         val filtered = unifiedDocs.filter { doc ->
-            val ext = when {
-                doc.deviceFile != null -> {
-                    val p = doc.deviceFile.path
-                    if (p.isNotEmpty() && p.contains(".")) p.substringAfterLast('.').lowercase()
-                    else doc.deviceFile.title.substringAfterLast('.', "").lowercase()
-                }
-                doc.originalDoc != null -> {
-                    doc.originalDoc.filePath.substringAfterLast('.', "").lowercase().ifEmpty { "pdf" }
-                }
-                doc.isPdf -> "pdf"
-                else -> ""
-            }
-
-            val typeBadge = when (doc.fileType) {
-                DeviceFileType.PDF -> "pdf"
-                DeviceFileType.TEXT -> "txt"
-                else -> "file"
-            }
-
             val matchesQuery = if (query.isEmpty()) {
                 true
             } else {
+                val ext = when {
+                    doc.deviceFile != null -> {
+                        val p = doc.deviceFile.path
+                        if (p.isNotEmpty() && p.contains(".")) p.substringAfterLast('.').lowercase()
+                        else doc.deviceFile.title.substringAfterLast('.', "").lowercase()
+                    }
+                    doc.originalDoc != null -> {
+                        doc.originalDoc.filePath.substringAfterLast('.', "").lowercase().ifEmpty { "pdf" }
+                    }
+                    doc.isPdf -> "pdf"
+                    else -> ""
+                }
+                val typeBadge = when (doc.fileType) {
+                    DeviceFileType.PDF -> "pdf"
+                    DeviceFileType.TEXT -> "txt"
+                    else -> "file"
+                }
                 val cleanQuery = if (query.startsWith(".")) query.removePrefix(".") else query
                 doc.title.contains(query, ignoreCase = true) ||
                     "${doc.title}.$ext".contains(query, ignoreCase = true) ||
@@ -432,17 +468,44 @@ fun HomeScreen(
                         )
                     }
 
-                    // B&W QR Camera Scanner
+                    // Developer Website Link (IK Logo -> https://ishantkohli.vercel.app)
                     IconButton(
-                        onClick = { showQrScannerDialog = true },
-                        modifier = Modifier.testTag("qr_scanner_header_button")
+                        onClick = {
+                            try {
+                                val intent = Intent(
+                                    Intent.ACTION_VIEW,
+                                    Uri.parse("https://ishantkohli.vercel.app")
+                                ).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            } catch (_: Exception) {
+                                Toast.makeText(
+                                    context,
+                                    "Could not open browser for ishantkohli.vercel.app",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        modifier = Modifier
+                            .testTag("developer_website_header_button")
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.QrCodeScanner,
-                            contentDescription = "Scan QR Code",
-                            tint = AdfElectricCyan,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF0A0A0A))
+                                .border(1.dp, Color(0xFFE5C158), RoundedCornerShape(8.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_ik_logo),
+                                contentDescription = "Visit Ishant Kohli website",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
 
 
@@ -817,21 +880,29 @@ fun HomeScreen(
                         Spacer(modifier = Modifier.height(10.dp))
 
                         // Category & Extension Quick Filter Pills
-                        val filterCategories = listOf("All Files", "PDFs Only", "TXT Files", "Starred ⭐", "Pinned 📌")
+                        val filterCategories = remember {
+                            listOf("All Files", "PDFs Only", "TXT Files", "Starred ⭐", "Pinned 📌")
+                        }
+                        val activeChipBorder = remember {
+                            androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                Brush.horizontalGradient(listOf(AdfElectricCyan, AdfVibrantBlue))
+                            )
+                        }
+                        val inactiveChipBorder = remember {
+                            androidx.compose.foundation.BorderStroke(1.dp, AdfBorderSubtle)
+                        }
                         LazyRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            items(filterCategories.size) { index ->
+                            items(filterCategories.size, key = { it }) { index ->
                                 val isSelected = selectedFilterTab == index
                                 Surface(
                                     onClick = { selectedFilterTab = index },
                                     shape = RoundedCornerShape(20.dp),
                                     color = if (isSelected) AdfElectricCyan.copy(alpha = 0.15f) else AdfObsidianSurface,
-                                    border = CardDefaults.outlinedCardBorder().copy(
-                                        brush = if (isSelected) Brush.horizontalGradient(listOf(AdfElectricCyan, AdfVibrantBlue))
-                                        else Brush.horizontalGradient(listOf(AdfBorderSubtle, AdfBorderSubtle))
-                                    ),
+                                    border = if (isSelected) activeChipBorder else inactiveChipBorder,
                                     modifier = Modifier.testTag("filter_tab_$index")
                                 ) {
                                     Text(
@@ -852,7 +923,7 @@ fun HomeScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            item {
+                            item(key = "folders_label") {
                                 Text(
                                     text = "Folders:",
                                     color = AdfTextMuted,
@@ -861,16 +932,13 @@ fun HomeScreen(
                                     modifier = Modifier.padding(end = 2.dp)
                                 )
                             }
-                            items(availableCategories) { category ->
+                            items(availableCategories, key = { it }) { category ->
                                 val isCatSelected = selectedCategory.equals(category, ignoreCase = true)
                                 Surface(
                                     onClick = { selectedCategory = category },
                                     shape = RoundedCornerShape(10.dp),
                                     color = if (isCatSelected) AdfElectricCyan.copy(alpha = 0.2f) else AdfSurfaceCard,
-                                    border = CardDefaults.outlinedCardBorder().copy(
-                                        brush = if (isCatSelected) Brush.horizontalGradient(listOf(AdfElectricCyan, AdfVibrantBlue))
-                                        else Brush.horizontalGradient(listOf(AdfBorderSubtle, AdfBorderSubtle))
-                                    ),
+                                    border = if (isCatSelected) activeChipBorder else inactiveChipBorder,
                                     modifier = Modifier.testTag("filter_folder_$category")
                                 ) {
                                     Text(
@@ -984,6 +1052,7 @@ fun HomeScreen(
                         UnifiedDocumentCard(
                             doc = item,
                             context = context,
+                            isLiquidTheme = isLiquidTheme,
                             isSelectionMode = isSelectionMode,
                             isSelected = isCardSelected,
                             onLongPress = {
@@ -1050,10 +1119,16 @@ fun HomeScreen(
                                     viewModel.moveDocumentToVault(item.originalDoc)
                                 }
                             },
+                            onShare = {
+                                homeShareErrorMessage = null
+                                shareTargetDoc = item
+                            },
+                            onSetPassword = {
+                                passwordErrorMessage = null
+                                passwordTargetDoc = item
+                            },
                             onDelete = {
-                                if (item.originalDoc != null) {
-                                    viewModel.deleteDocument(item.originalDoc)
-                                }
+                                deleteConfirmDoc = item
                             },
                             onPreviewFirstPage = {
                                 previewDoc = item
@@ -1144,7 +1219,6 @@ fun HomeScreen(
         RefreshRateDialog(
             showFpsHud = showFpsHud,
             onToggleFpsHud = { viewModel.setShowFpsHud(it) },
-            onReplayBootup = { viewModel.navigateTo(AppScreen.BOOTUP_SHOWCASE) },
             onDismiss = { showRefreshRateDialog = false }
         )
     }
@@ -1152,12 +1226,6 @@ fun HomeScreen(
     if (showThemeDialog) {
         ThemeSelectorDialog(
             onDismiss = { showThemeDialog = false }
-        )
-    }
-
-    if (showQrScannerDialog) {
-        QrCameraScannerDialog(
-            onDismiss = { showQrScannerDialog = false }
         )
     }
 
@@ -1189,9 +1257,139 @@ fun HomeScreen(
             },
             onCheckUpdates = {
                 updateViewModel?.checkForUpdates(context, manual = true)
+            }
+        )
+    }
+
+    // Delete Document Confirmation Dialog (supports both Library DB docs and scanned Device Storage files)
+    deleteConfirmDoc?.let { target ->
+        DeleteDocumentConfirmDialog(
+            title = target.title,
+            isDeviceStorageFile = target.originalDoc == null && target.deviceFile != null,
+            isSample = target.isSample,
+            isDeleting = isDeletingDoc,
+            onDismiss = { if (!isDeletingDoc) deleteConfirmDoc = null },
+            onConfirm = {
+                isDeletingDoc = true
+                val dbDoc = target.originalDoc
+                val devFile = target.deviceFile
+                if (dbDoc != null) {
+                    viewModel.deleteDocument(dbDoc) { _, msg ->
+                        isDeletingDoc = false
+                        deleteConfirmDoc = null
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                } else if (devFile != null) {
+                    viewModel.deleteDeviceFile(devFile) { _, msg ->
+                        isDeletingDoc = false
+                        deleteConfirmDoc = null
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }
+                } else {
+                    isDeletingDoc = false
+                    deleteConfirmDoc = null
+                }
+            }
+        )
+    }
+
+    // Set PDF Password Dialog (real AES-256 via PdfSecurityEngine)
+    passwordTargetDoc?.let { target ->
+        val writablePath = target.originalDoc?.filePath?.takeIf { it.isNotBlank() }
+            ?: target.deviceFile?.path.orEmpty()
+        val canReplace = remember(target.id, writablePath) {
+            !target.isSample && writablePath.isNotBlank() && runCatching {
+                val f = File(writablePath)
+                f.exists() && f.canWrite()
+            }.getOrDefault(false)
+        }
+        SetDocumentPasswordDialog(
+            title = target.title,
+            canReplaceOriginal = canReplace,
+            isEncrypting = isEncryptingDoc,
+            errorMessage = passwordErrorMessage,
+            onDismiss = {
+                if (!isEncryptingDoc) {
+                    passwordErrorMessage = null
+                    passwordTargetDoc = null
+                }
             },
-            onOpenUpdateSettings = {
-                updateViewModel?.openSettingsDialog()
+            onConfirm = { password, allowPrinting, allowCopying, replaceOriginal ->
+                isEncryptingDoc = true
+                passwordErrorMessage = null
+                viewModel.protectUnifiedPdfWithPassword(
+                    doc = target.originalDoc,
+                    deviceFile = target.deviceFile,
+                    userPassword = password,
+                    replaceOriginal = replaceOriginal,
+                    allowPrinting = allowPrinting,
+                    allowCopying = allowCopying
+                ) { res ->
+                    isEncryptingDoc = false
+                    res.onSuccess { saved ->
+                        passwordTargetDoc = null
+                        val notice = if (replaceOriginal && canReplace) {
+                            "Password set on ${saved.title}.pdf"
+                        } else {
+                            "Saved protected PDF: ${saved.title}.pdf"
+                        }
+                        Toast.makeText(context, notice, Toast.LENGTH_LONG).show()
+                    }.onFailure { err ->
+                        passwordErrorMessage = err.localizedMessage ?: "Failed to set password on PDF."
+                    }
+                }
+            }
+        )
+    }
+
+    // Share Options Bottom Sheet (supports Original Name, TXT, Image PNG, DOCX, and Change Name & Share)
+    shareTargetDoc?.let { target ->
+        val sheetDoc = remember(target.id, target.title, target.originalDoc, target.deviceFile) {
+            target.originalDoc ?: DocumentEntity(
+                id = -target.id.hashCode().toLong(),
+                uriString = target.deviceFile?.uri?.toString().orEmpty(),
+                title = target.title,
+                filePath = target.deviceFile?.path.orEmpty(),
+                pageCount = target.pageCount,
+                fileSizeBytes = target.sizeBytes
+            )
+        }
+        ShareOptionsBottomSheet(
+            doc = sheetDoc,
+            annotationCount = 0,
+            hasWatermark = false,
+            isPreparingShare = isPreparingHomeShare,
+            isPdf = target.isPdf,
+            errorMessage = homeShareErrorMessage,
+            onDismiss = {
+                if (!isPreparingHomeShare) {
+                    homeShareErrorMessage = null
+                    shareTargetDoc = null
+                }
+            },
+            onSelectOption = { option, customName ->
+                isPreparingHomeShare = true
+                homeShareErrorMessage = null
+                viewModel.prepareShareForUnifiedDoc(
+                    doc = target.originalDoc,
+                    deviceFile = target.deviceFile,
+                    option = option,
+                    customName = customName
+                ) { result ->
+                    isPreparingHomeShare = false
+                    result.onSuccess { prepared ->
+                        shareTargetDoc = null
+                        try {
+                            context.startActivity(ShareCoordinator.buildShareIntent(context, prepared))
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "No app available to share document", Toast.LENGTH_SHORT).show()
+                        }
+                    }.onFailure { err ->
+                        val msg = err.localizedMessage ?: "Failed to prepare file for sharing."
+                        homeShareErrorMessage = msg
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         )
     }
@@ -1407,6 +1605,7 @@ fun QuickToolChip(
 fun UnifiedDocumentCard(
     doc: UnifiedDocItem,
     context: Context,
+    isLiquidTheme: Boolean = false,
     isSelectionMode: Boolean = false,
     isSelected: Boolean = false,
     onLongPress: () -> Unit = {},
@@ -1418,6 +1617,8 @@ fun UnifiedDocumentCard(
     onTogglePin: () -> Unit = {},
     onAssignCategory: () -> Unit = {},
     onMoveToVault: () -> Unit = {},
+    onShare: () -> Unit = {},
+    onSetPassword: () -> Unit = {},
     onDelete: () -> Unit,
     onPreviewFirstPage: () -> Unit = {}
 ) {
@@ -1435,8 +1636,13 @@ fun UnifiedDocumentCard(
         else -> "FILE"
     }
 
-    val activeThemeStyle by ThemeManager.currentTheme.collectAsStateWithLifecycle()
-    val isLiquidTheme = activeThemeStyle == AppThemeStyle.LIQUID_GLASS || activeThemeStyle == AppThemeStyle.FROSTED_CRYSTAL
+    val borderStroke = when {
+        isSelected -> SelectedCardBorder
+        isLiquidTheme -> LiquidCardBorder
+        doc.fileType == DeviceFileType.PDF -> PdfCardBorder
+        doc.fileType == DeviceFileType.TEXT -> TextCardBorder
+        else -> DefaultCardBorder
+    }
 
     Card(
         colors = CardDefaults.cardColors(
@@ -1446,15 +1652,8 @@ fun UnifiedDocumentCard(
                 else -> AdfObsidianSurface
             }
         ),
-        shape = RoundedCornerShape(16.dp),
-        border = CardDefaults.outlinedCardBorder().copy(
-            width = if (isSelected) 2.dp else 1.dp,
-            brush = when {
-                isSelected -> Brush.linearGradient(listOf(AdfElectricCyan, AdfVibrantBlue))
-                isLiquidTheme -> LiquidGlassBorderGradient
-                else -> Brush.linearGradient(listOf(AdfBorderSubtle, badgeColor.copy(alpha = 0.25f)))
-            }
-        ),
+        shape = CardCornerShape,
+        border = borderStroke,
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 5.dp)
@@ -1482,9 +1681,9 @@ fun UnifiedDocumentCard(
             Box(
                 modifier = Modifier
                     .size(46.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(DocThumbShape)
                     .background(badgeColor.copy(alpha = 0.14f))
-                    .border(1.dp, badgeColor.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                    .border(1.dp, badgeColor.copy(alpha = 0.28f), DocThumbShape)
                     .clickable(enabled = doc.isPdf && !isSelectionMode) { onPreviewFirstPage() },
                 contentAlignment = Alignment.Center
             ) {
@@ -1566,18 +1765,26 @@ fun UnifiedDocumentCard(
                         Text("•", color = AdfTextMuted, style = MaterialTheme.typography.bodySmall)
                     }
 
-                    if (doc.sizeBytes > 0) {
+                    val displaySize = doc.formattedSize.ifEmpty {
+                        if (doc.sizeBytes > 0L) remember(doc.sizeBytes) { Formatter.formatShortFileSize(context, doc.sizeBytes) } else ""
+                    }
+                    if (displaySize.isNotEmpty()) {
                         Text(
-                            text = Formatter.formatShortFileSize(context, doc.sizeBytes),
+                            text = displaySize,
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                             color = AdfTextSecondary
                         )
                         Text("•", color = AdfTextMuted, style = MaterialTheme.typography.bodySmall)
                     }
 
-                    if (doc.dateModified > 0) {
+                    val displayDate = doc.formattedDate.ifEmpty {
+                        if (doc.dateModified > 0L) remember(doc.dateModified) {
+                            SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(doc.dateModified))
+                        } else ""
+                    }
+                    if (displayDate.isNotEmpty()) {
                         Text(
-                            text = unifiedDocDateFormat.format(Date(doc.dateModified)),
+                            text = displayDate,
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                             color = AdfTextMuted
                         )
@@ -1615,90 +1822,110 @@ fun UnifiedDocumentCard(
                     AdfIcon.MenuDots(size = 18.dp, color = AdfTextSecondary)
                 }
 
-                DropdownMenu(
-                    expanded = showMenu,
-                    onDismissRequest = { showMenu = false },
-                    modifier = Modifier.background(AcrobatDarkSurfaceElevated)
-                ) {
-                    if (doc.originalDoc != null) {
-                        DropdownMenuItem(
-                            text = { Text(if (doc.isPinned) "Unpin Document" else "Pin to Top", color = AdfElectricCyan) },
-                            leadingIcon = { Icon(Icons.Default.PushPin, contentDescription = null, tint = AdfElectricCyan, modifier = Modifier.size(18.dp)) },
-                            onClick = {
-                                showMenu = false
-                                onTogglePin()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Move to Folder (${doc.folderCategory})", color = AdfTextPrimary) },
-                            leadingIcon = { Icon(Icons.Default.Folder, contentDescription = null, tint = AdfElectricCyan, modifier = Modifier.size(18.dp)) },
-                            onClick = {
-                                showMenu = false
-                                onAssignCategory()
-                            }
-                        )
-                    }
-                    if (doc.isPdf) {
-                        DropdownMenuItem(
-                            text = { Text("Open Reader & Tools", color = AdfTextPrimary) },
-                            leadingIcon = { AdfIcon.Tools(size = 18.dp, primaryColor = AdfElectricCyan) },
-                            onClick = {
-                                showMenu = false
-                                onOpenStandard()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Pure Viewer (Distraction Free)", color = AdfTextPrimary) },
-                            leadingIcon = { AdfIcon.PureViewer(size = 18.dp, primaryColor = Color(0xFF10B981)) },
-                            onClick = {
-                                showMenu = false
-                                onOpenPureViewer()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Preview First Page", color = AdfElectricCyan) },
-                            leadingIcon = { AdfIcon.PureViewer(size = 18.dp, primaryColor = AdfElectricCyan) },
-                            onClick = {
-                                showMenu = false
-                                onPreviewFirstPage()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Organize Pages", color = AdfTextPrimary) },
-                            leadingIcon = { AdfIcon.Layers(size = 18.dp, primaryColor = AdfElectricCyan) },
-                            onClick = {
-                                showMenu = false
-                                onOrganize()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Convert to Word (.docx)", color = AdfTextPrimary) },
-                            leadingIcon = { AdfIcon.WordDoc(size = 18.dp, primaryColor = AdfVibrantBlue) },
-                            onClick = {
-                                showMenu = false
-                                onConvertToOther()
-                            }
-                        )
-                    } else {
-                        DropdownMenuItem(
-                            text = { Text("Open TXT Viewer", color = AdfTextPrimary) },
-                            leadingIcon = { AdfIcon.FileOpen(size = 18.dp, primaryColor = AdfElectricCyan) },
-                            onClick = {
-                                showMenu = false
-                                onOpenStandard()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Convert TXT to PDF", color = AdfTextPrimary) },
-                            leadingIcon = { AdfIcon.PdfDoc(size = 18.dp, primaryColor = AdfCoral) },
-                            onClick = {
-                                showMenu = false
-                                onConvertToOther()
-                            }
-                        )
-                    }
-                    if (doc.originalDoc != null) {
+                if (showMenu) {
+                    DropdownMenu(
+                        expanded = true,
+                        onDismissRequest = { showMenu = false },
+                        modifier = Modifier.background(AcrobatDarkSurfaceElevated)
+                    ) {
+                        if (doc.originalDoc != null) {
+                            DropdownMenuItem(
+                                text = { Text(if (doc.isPinned) "Unpin Document" else "Pin to Top", color = AdfElectricCyan) },
+                                leadingIcon = { Icon(Icons.Default.PushPin, contentDescription = null, tint = AdfElectricCyan, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    showMenu = false
+                                    onTogglePin()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Move to Folder (${doc.folderCategory})", color = AdfTextPrimary) },
+                                leadingIcon = { Icon(Icons.Default.Folder, contentDescription = null, tint = AdfElectricCyan, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    showMenu = false
+                                    onAssignCategory()
+                                }
+                            )
+                        }
                         if (doc.isPdf) {
+                            DropdownMenuItem(
+                                text = { Text("Open Reader & Tools", color = AdfTextPrimary) },
+                                leadingIcon = { AdfIcon.Tools(size = 18.dp, primaryColor = AdfElectricCyan) },
+                                onClick = {
+                                    showMenu = false
+                                    onOpenStandard()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Pure Viewer (Distraction Free)", color = AdfTextPrimary) },
+                                leadingIcon = { AdfIcon.PureViewer(size = 18.dp, primaryColor = Color(0xFF10B981)) },
+                                onClick = {
+                                    showMenu = false
+                                    onOpenPureViewer()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Preview First Page", color = AdfElectricCyan) },
+                                leadingIcon = { AdfIcon.PureViewer(size = 18.dp, primaryColor = AdfElectricCyan) },
+                                onClick = {
+                                    showMenu = false
+                                    onPreviewFirstPage()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Organize Pages", color = AdfTextPrimary) },
+                                leadingIcon = { AdfIcon.Layers(size = 18.dp, primaryColor = AdfElectricCyan) },
+                                onClick = {
+                                    showMenu = false
+                                    onOrganize()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Convert to Word (.docx)", color = AdfTextPrimary) },
+                                leadingIcon = { AdfIcon.WordDoc(size = 18.dp, primaryColor = AdfVibrantBlue) },
+                                onClick = {
+                                    showMenu = false
+                                    onConvertToOther()
+                                }
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Open TXT Viewer", color = AdfTextPrimary) },
+                                leadingIcon = { AdfIcon.FileOpen(size = 18.dp, primaryColor = AdfElectricCyan) },
+                                onClick = {
+                                    showMenu = false
+                                    onOpenStandard()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Convert TXT to PDF", color = AdfTextPrimary) },
+                                leadingIcon = { AdfIcon.PdfDoc(size = 18.dp, primaryColor = AdfCoral) },
+                                onClick = {
+                                    showMenu = false
+                                    onConvertToOther()
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("Share...", color = AdfElectricCyan, fontWeight = FontWeight.SemiBold) },
+                            leadingIcon = { Icon(Icons.Default.Share, contentDescription = null, tint = AdfElectricCyan, modifier = Modifier.size(18.dp)) },
+                            modifier = Modifier.testTag("doc_menu_share"),
+                            onClick = {
+                                showMenu = false
+                                onShare()
+                            }
+                        )
+                        if (doc.isPdf) {
+                            DropdownMenuItem(
+                                text = { Text("Set Password (AES-256)", color = Color(0xFF10B981), fontWeight = FontWeight.SemiBold) },
+                                leadingIcon = { Icon(Icons.Default.VpnKey, contentDescription = null, tint = Color(0xFF10B981), modifier = Modifier.size(18.dp)) },
+                                modifier = Modifier.testTag("doc_menu_set_password"),
+                                onClick = {
+                                    showMenu = false
+                                    onSetPassword()
+                                }
+                            )
+                        }
+                        if (doc.originalDoc != null && doc.isPdf) {
                             DropdownMenuItem(
                                 text = { Text("Move to Private Vault", color = Color(0xFF10B981)) },
                                 leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = Color(0xFF10B981), modifier = Modifier.size(18.dp)) },
@@ -1708,9 +1935,11 @@ fun UnifiedDocumentCard(
                                 }
                             )
                         }
+                        HorizontalDivider(color = AcrobatDarkBorder)
                         DropdownMenuItem(
-                            text = { Text("Delete Document", color = AdfCoral) },
+                            text = { Text("Delete Document", color = AdfCoral, fontWeight = FontWeight.SemiBold) },
                             leadingIcon = { AdfIcon.Delete(size = 18.dp, color = AdfCoral) },
+                            modifier = Modifier.testTag("doc_menu_delete"),
                             onClick = {
                                 showMenu = false
                                 onDelete()

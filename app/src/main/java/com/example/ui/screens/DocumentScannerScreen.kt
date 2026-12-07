@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.DocumentEntity
 import com.example.data.scan.DocumentEdgeDetector
 import com.example.data.scan.DocumentOcrEngine
@@ -61,6 +62,7 @@ import com.example.ui.screens.scanner.CameraXDocumentCaptureView
 import com.example.ui.screens.scanner.PerspectiveCropOverlay
 import com.example.ui.theme.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -78,7 +80,7 @@ fun DocumentScannerScreen(
 
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    val activeThemeStyle by ThemeManager.currentTheme.collectAsState()
+    val activeThemeStyle by ThemeManager.currentTheme.collectAsStateWithLifecycle()
     val isLiquidTheme = activeThemeStyle == AppThemeStyle.LIQUID_GLASS || activeThemeStyle == AppThemeStyle.FROSTED_CRYSTAL
 
     val scannedPages = remember { mutableStateListOf<ScannedPage>() }
@@ -276,9 +278,26 @@ fun DocumentScannerScreen(
 
     var cachedRawBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var cachedUri by remember { mutableStateOf<Uri?>(null) }
+    var lastRenderedIntensity by remember { mutableFloatStateOf(activeIntensity) }
     val targetPreviewUri = if (isCropOverlayActive) activePage?.uncroppedSourceUri else activePage?.sourceUri
 
-    // Asynchronously refresh the high-resolution preview bitmap with in-memory caching
+    // Release cached preview & thumbnail bitmaps when leaving the scanner screen
+    DisposableEffect(Unit) {
+        onDispose {
+            val prev = previewBitmap
+            val raw = cachedRawBitmap
+            previewBitmap = null
+            cachedRawBitmap = null
+            if (prev != null && prev !== raw && !prev.isRecycled) prev.recycle()
+            if (raw != null && !raw.isRecycled) raw.recycle()
+            filterThumbnailsMap.values.forEach { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            filterThumbnailsMap = emptyMap()
+        }
+    }
+
+    // Asynchronously refresh interactive preview bitmap (capped at 1280px for speed; full 2048px used for PDF export)
     LaunchedEffect(
         selectedPageIndex,
         activeFilter,
@@ -291,18 +310,29 @@ fun DocumentScannerScreen(
         scannedPages.size
     ) {
         if (!isCaptureViewActive && activePage != null && targetPreviewUri != null) {
-            val loadedRaw = if (cachedRawBitmap != null && cachedUri == targetPreviewUri) {
+            val isSameUri = cachedRawBitmap != null && cachedUri == targetPreviewUri
+            if (isSameUri && activeIntensity != lastRenderedIntensity) {
+                delay(40L) // Smooth slider drag debounce without queuing redundant bitmap passes
+            }
+            lastRenderedIntensity = activeIntensity
+
+            val loadedRaw = if (isSameUri && cachedRawBitmap?.isRecycled == false) {
                 cachedRawBitmap
             } else {
                 withContext(Dispatchers.IO) {
-                    DocumentScanProcessor.loadBitmapFromUri(context, targetPreviewUri)
-                }?.also {
-                    cachedRawBitmap = it
+                    DocumentScanProcessor.loadBitmapFromUri(context, targetPreviewUri, maxDimension = 1280)
+                }?.also { fresh ->
+                    val oldRaw = cachedRawBitmap
+                    val oldPrev = previewBitmap
+                    cachedRawBitmap = fresh
                     cachedUri = targetPreviewUri
+                    if (oldRaw != null && oldRaw !== fresh && oldRaw !== oldPrev && !oldRaw.isRecycled) {
+                        oldRaw.recycle()
+                    }
                 }
             }
 
-            if (loadedRaw != null) {
+            if (loadedRaw != null && !loadedRaw.isRecycled) {
                 val processed = withContext(Dispatchers.Default) {
                     DocumentScanProcessor.processBitmap(
                         source = loadedRaw,
@@ -311,29 +341,33 @@ fun DocumentScannerScreen(
                         filterIntensity = activeIntensity
                     )
                 }
+                val oldPreview = previewBitmap
                 previewBitmap = processed
+                if (oldPreview != null && oldPreview !== processed && oldPreview !== cachedRawBitmap && !oldPreview.isRecycled) {
+                    oldPreview.recycle()
+                }
             }
         }
     }
 
-    // Generate live thumbnail previews for each filter option in the filter bar
+    // Generate live thumbnail previews from a single scaled base bitmap
     LaunchedEffect(selectedPageIndex, isCaptureViewActive, activePage?.sourceUri) {
         if (!isCaptureViewActive && activePage != null) {
             withContext(Dispatchers.IO) {
-                val raw = DocumentScanProcessor.loadBitmapFromUri(context, activePage.sourceUri, maxDimension = 300)
+                val raw = DocumentScanProcessor.loadBitmapFromUri(context, activePage.sourceUri, maxDimension = 240)
                 if (raw != null) {
-                    val thumbs = mutableMapOf<ScanFilter, Bitmap>()
-                    try {
-                        ScanFilter.entries.forEach { filterOption ->
-                            val thumb = DocumentScanProcessor.createFilterPreviewThumbnail(raw, filterOption, targetSize = 100)
-                            thumbs[filterOption] = thumb
-                        }
-                        withContext(Dispatchers.Main) {
-                            filterThumbnailsMap = thumbs
-                        }
+                    val thumbs = try {
+                        DocumentScanProcessor.createAllFilterPreviewThumbnails(raw, targetSize = 100)
                     } finally {
-                        if (thumbs.values.none { it === raw } && !raw.isRecycled) {
-                            raw.recycle()
+                        if (!raw.isRecycled) raw.recycle()
+                    }
+                    withContext(Dispatchers.Main) {
+                        val oldThumbs = filterThumbnailsMap
+                        filterThumbnailsMap = thumbs
+                        oldThumbs.values.forEach { old ->
+                            if (thumbs.values.none { it === old } && !old.isRecycled) {
+                                old.recycle()
+                            }
                         }
                     }
                 }
@@ -425,10 +459,6 @@ fun DocumentScannerScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            if (isLiquidTheme) {
-                LiquidGlassBackground {}
-            }
-
             if (isCaptureViewActive) {
                 CameraXDocumentCaptureView(
                     hasCameraPermission = hasCameraPermission,
@@ -467,28 +497,26 @@ fun DocumentScannerScreen(
                                     } else capturedUri
                                 }
                             } else {
-                                // Run deterministic edge detection once on still image if none provided
+                                // Single-decode edge detection + perspective warp (avoids decoding JPEG twice)
                                 withContext(Dispatchers.IO) {
-                                    val bmp = DocumentScanProcessor.loadBitmapFromUri(context, capturedUri, 1200)
-                                    val q = bmp?.let { b ->
-                                        val r = DocumentEdgeDetector.detectFromBitmap(b).quad
-                                        if (!b.isRecycled) b.recycle()
-                                        r
-                                    }
-                                    resolvedQuad = q
-                                    if (q != null) {
-                                        val fullRaw = DocumentScanProcessor.loadBitmapFromUri(context, capturedUri)
-                                        if (fullRaw != null) {
+                                    val fullRaw = DocumentScanProcessor.loadBitmapFromUri(context, capturedUri)
+                                    if (fullRaw != null) {
+                                        val q = DocumentEdgeDetector.detectFromBitmap(fullRaw).quad
+                                        resolvedQuad = q
+                                        if (q != null) {
                                             val warped = DocumentScanProcessor.warpPerspectiveQuad(fullRaw, q)
                                             if (warped !== fullRaw && !fullRaw.isRecycled) fullRaw.recycle()
                                             val outFile = File(context.cacheDir, "scan_auto_warp_${System.currentTimeMillis()}.jpg")
                                             FileOutputStream(outFile).use { out ->
                                                 warped.compress(Bitmap.CompressFormat.JPEG, 92, out)
                                             }
-                                            warped.recycle()
+                                            if (!warped.isRecycled) warped.recycle()
                                             trackedTempFiles.add(outFile)
                                             Uri.fromFile(outFile)
-                                        } else capturedUri
+                                        } else {
+                                            if (!fullRaw.isRecycled) fullRaw.recycle()
+                                            capturedUri
+                                        }
                                     } else capturedUri
                                 }
                             }

@@ -70,6 +70,25 @@ private data class MainNavTab(
     val testTag: String
 )
 
+private val SECONDARY_BACK_SCREENS = setOf(
+    AppScreen.CONVERSION_HUB,
+    AppScreen.SIGNATURE_VAULT,
+    AppScreen.SUPPORT,
+    AppScreen.CREDITS,
+    AppScreen.FEEDBACK,
+    AppScreen.LEGAL_CENTER,
+    AppScreen.PRIVATE_VAULT
+)
+
+private val MAIN_TAB_SCREENS = setOf(
+    AppScreen.HOME,
+    AppScreen.CONVERSION_HUB,
+    AppScreen.SIGNATURE_VAULT,
+    AppScreen.SUPPORT,
+    AppScreen.CREDITS,
+    AppScreen.FEEDBACK
+)
+
 class MainActivity : FragmentActivity() {
 
     private val activeIntentFlow = MutableStateFlow<Intent?>(null)
@@ -154,16 +173,7 @@ class MainActivity : FragmentActivity() {
                             }
 
                             // Navigate back to Home from secondary top-level destinations
-                            if (currentScreen in listOf(
-                                    AppScreen.CONVERSION_HUB,
-                                    AppScreen.SIGNATURE_VAULT,
-                                    AppScreen.SUPPORT,
-                                    AppScreen.CREDITS,
-                                    AppScreen.FEEDBACK,
-                                    AppScreen.LEGAL_CENTER,
-                                    AppScreen.PRIVATE_VAULT
-                                )
-                            ) {
+                            if (currentScreen in SECONDARY_BACK_SCREENS) {
                                 BackHandler {
                                     viewModel.navigateTo(AppScreen.HOME)
                                 }
@@ -231,14 +241,7 @@ class MainActivity : FragmentActivity() {
                                 )
                             }
 
-                            val isMainTab = currentScreen in listOf(
-                                AppScreen.HOME,
-                                AppScreen.CONVERSION_HUB,
-                                AppScreen.SIGNATURE_VAULT,
-                                AppScreen.SUPPORT,
-                                AppScreen.CREDITS,
-                                AppScreen.FEEDBACK
-                            )
+                            val isMainTab = currentScreen in MAIN_TAB_SCREENS
 
                             Scaffold(
                                 containerColor = if (isLiquidTheme) Color.Transparent else MaterialTheme.colorScheme.background,
@@ -368,10 +371,6 @@ class MainActivity : FragmentActivity() {
                                             transitionSpec = NavigationTransitions.appScreenSpec()
                                         ) { screen ->
                                             when (screen) {
-                                                AppScreen.BOOTUP_SHOWCASE -> BootupShowcaseScreen(
-                                                    viewModel = viewModel,
-                                                    onFinishBootup = { viewModel.navigateTo(AppScreen.HOME) }
-                                                )
                                                 AppScreen.HOME -> HomeScreen(
                                                     viewModel = viewModel,
                                                     updateViewModel = updateViewModel

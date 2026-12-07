@@ -133,7 +133,7 @@ fun PdfToImagesTab(
                         Text("No PDF documents found. Open or pick a PDF first.", color = AcrobatTextSecondary, style = MaterialTheme.typography.bodySmall)
                     } else {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(documents) { doc ->
+                            items(documents, key = { it.id }) { doc ->
                                 val isSelected = selectedDoc?.id == doc.id
                                 FilterChip(
                                     selected = isSelected,
@@ -634,7 +634,7 @@ fun PdfToWordTab(
                         Text("No PDF documents in library.", color = AcrobatTextMuted, fontSize = 12.sp)
                     } else {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(documents) { doc ->
+                            items(documents, key = { it.id }) { doc ->
                                 val isSelected = selectedDoc?.id == doc.id
                                 FilterChip(
                                     selected = isSelected,
@@ -797,7 +797,7 @@ fun WatermarkStudioTab(
                         Text("No documents available.", color = AcrobatTextSecondary)
                     } else {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(documents) { doc ->
+                            items(documents, key = { it.id }) { doc ->
                                 val isSelected = selectedDoc?.id == doc.id
                                 FilterChip(
                                     selected = isSelected,
@@ -1176,7 +1176,7 @@ fun PdfToTxtTab(
                         Text("No PDF documents in library.", color = AcrobatTextMuted, fontSize = 12.sp)
                     } else {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(documents) { doc ->
+                            items(documents, key = { it.id }) { doc ->
                                 val isSelected = selectedDoc?.id == doc.id
                                 FilterChip(
                                     selected = isSelected,

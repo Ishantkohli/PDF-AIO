@@ -259,17 +259,24 @@ object DocumentEdgeDetector {
         val yPlane = imageProxy.planes.firstOrNull() ?: return DetectionResult(null, 0f, 0f)
         val rawW = imageProxy.width
         val rawH = imageProxy.height
+        if (rawW <= 0 || rawH <= 0) return DetectionResult(null, 0f, 0f)
+
         val yRowStride = yPlane.rowStride
         val yPixelStride = yPlane.pixelStride
         val yBuf = yPlane.buffer
-        yBuf.rewind()
-        val yBytes = ByteArray(yBuf.remaining())
-        yBuf.get(yBytes)
+        val yLimit = yBuf.limit()
 
         val uPlane = imageProxy.planes.getOrNull(1)
         val vPlane = imageProxy.planes.getOrNull(2)
-        val uBytes = uPlane?.buffer?.let { b -> b.rewind(); ByteArray(b.remaining()).also { b.get(it) } }
-        val vBytes = vPlane?.buffer?.let { b -> b.rewind(); ByteArray(b.remaining()).also { b.get(it) } }
+        val uBuf = uPlane?.buffer
+        val vBuf = vPlane?.buffer
+        val uLimit = uBuf?.limit() ?: 0
+        val vLimit = vBuf?.limit() ?: 0
+        val uRowStride = uPlane?.rowStride ?: 0
+        val uPixelStride = uPlane?.pixelStride ?: 0
+        val vRowStride = vPlane?.rowStride ?: 0
+        val vPixelStride = vPlane?.pixelStride ?: 0
+        val hasChroma = uBuf != null && vBuf != null && uLimit > 0 && vLimit > 0
 
         val rotation = ((imageProxy.imageInfo.rotationDegrees % 360) + 360) % 360
         val rotatedPortrait = rotation == 90 || rotation == 270
@@ -280,34 +287,55 @@ object DocumentEdgeDetector {
         val scale = targetW.toFloat() / dispW.coerceAtLeast(1)
         val w = targetW.coerceAtLeast(32)
         val h = (dispH * scale).roundToInt().coerceAtLeast(32)
+        val total = w * h
 
-        val luma = IntArray(w * h)
-        val chromaU = IntArray(w * h) { 128 }
-        val chromaV = IntArray(w * h) { 128 }
+        val luma = IntArray(total)
+        val chromaU = IntArray(total) { 128 }
+        val chromaV = IntArray(total) { 128 }
+
+        val invHm1 = 1f / (h - 1).coerceAtLeast(1)
+        val invWm1 = 1f / (w - 1).coerceAtLeast(1)
+        val maxRawX = (rawW - 1).coerceAtLeast(0)
+        val maxRawY = (rawH - 1).coerceAtLeast(0)
 
         for (dy in 0 until h) {
-            val ny = dy.toFloat() / (h - 1).coerceAtLeast(1)
+            val ny = dy * invHm1
+            val rowOut = dy * w
             for (dx in 0 until w) {
-                val nx = dx.toFloat() / (w - 1).coerceAtLeast(1)
-                val (sxNorm, syNorm) = when (rotation) {
-                    90 -> ny to (1f - nx)
-                    180 -> (1f - nx) to (1f - ny)
-                    270 -> (1f - ny) to nx
-                    else -> nx to ny
+                val nx = dx * invWm1
+                val sxNorm: Float
+                val syNorm: Float
+                when (rotation) {
+                    90 -> {
+                        sxNorm = ny
+                        syNorm = 1f - nx
+                    }
+                    180 -> {
+                        sxNorm = 1f - nx
+                        syNorm = 1f - ny
+                    }
+                    270 -> {
+                        sxNorm = 1f - ny
+                        syNorm = nx
+                    }
+                    else -> {
+                        sxNorm = nx
+                        syNorm = ny
+                    }
                 }
-                val sx = (sxNorm * (rawW - 1)).roundToInt().coerceIn(0, rawW - 1)
-                val sy = (syNorm * (rawH - 1)).roundToInt().coerceIn(0, rawH - 1)
+                val sx = (sxNorm * maxRawX + 0.5f).toInt().coerceIn(0, maxRawX)
+                val sy = (syNorm * maxRawY + 0.5f).toInt().coerceIn(0, maxRawY)
                 val yIdx = sy * yRowStride + sx * yPixelStride
-                val outIdx = dy * w + dx
-                luma[outIdx] = if (yIdx in yBytes.indices) (yBytes[yIdx].toInt() and 0xFF) else 0
+                val outIdx = rowOut + dx
+                luma[outIdx] = if (yIdx in 0 until yLimit) (yBuf.get(yIdx).toInt() and 0xFF) else 0
 
-                if (uBytes != null && vBytes != null && uPlane != null && vPlane != null) {
-                    val cxIdx = sx / 2
-                    val cyIdx = sy / 2
-                    val uOff = cyIdx * uPlane.rowStride + cxIdx * uPlane.pixelStride
-                    val vOff = cyIdx * vPlane.rowStride + cxIdx * vPlane.pixelStride
-                    if (uOff in uBytes.indices) chromaU[outIdx] = uBytes[uOff].toInt() and 0xFF
-                    if (vOff in vBytes.indices) chromaV[outIdx] = vBytes[vOff].toInt() and 0xFF
+                if (hasChroma) {
+                    val cxIdx = sx shr 1
+                    val cyIdx = sy shr 1
+                    val uOff = cyIdx * uRowStride + cxIdx * uPixelStride
+                    val vOff = cyIdx * vRowStride + cxIdx * vPixelStride
+                    if (uOff in 0 until uLimit) chromaU[outIdx] = uBuf!!.get(uOff).toInt() and 0xFF
+                    if (vOff in 0 until vLimit) chromaV[outIdx] = vBuf!!.get(vOff).toInt() and 0xFF
                 }
             }
         }
@@ -665,14 +693,19 @@ object DocumentEdgeDetector {
                 if (isHorizontal && abs(dy) > abs(dx) * 0.78f) continue
                 if (!isHorizontal && abs(dx) > abs(dy) * 0.78f) continue
 
-                val line = Line2D(a = dy, b = -dx, c = dx * p1.y - dy * p1.x)
+                val a = dy
+                val b = -dx
+                val c = dx * p1.y - dy * p1.x
+                val norm = hypot(a, b).coerceAtLeast(1e-5f)
+                val scaledThreshold = 2.4f * norm
                 var inliers = 0
-                for (p in pts) {
-                    if (line.distanceTo(p) <= 2.4f) inliers++
+                for (k in 0 until pts.size) {
+                    val p = pts[k]
+                    if (abs(a * p.x + b * p.y + c) <= scaledThreshold) inliers++
                 }
                 if (inliers > bestInliers) {
                     bestInliers = inliers
-                    bestLine = line
+                    bestLine = Line2D(a = a, b = b, c = c)
                 }
             }
         }

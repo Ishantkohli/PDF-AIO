@@ -38,12 +38,12 @@ data class LegalPolicyDocument(
 
 /**
  * Single source of truth for the In-App Legal & Privacy Center.
- * Synchronized factually with PDF (AIO) v5.3.0 (versionCode 530) source code and /ADF-AIO-Policies/.
+ * Synchronized factually with PDF (AIO) v5.4.0 (versionCode 540) source code and /ADF-AIO-Policies/.
  */
 object LegalPoliciesRepository {
     const val APP_NAME = "PDF (AIO)"
     const val APP_ID = "com.aistudio.acrobatreader.hptwqz"
-    const val APP_VERSION = "5.3.0"
+    const val APP_VERSION = "5.4.0"
     const val DEVELOPER_NAME = "Ishant Kohli"
     const val DEVELOPER_EMAIL = "ishantkohlikohli@gmail.com"
     const val DEVELOPER_WEBSITE = "https://ishantkohli.github.io/Web"
@@ -59,7 +59,7 @@ object LegalPoliciesRepository {
                 fileName = "01-PRIVACY-POLICY.md",
                 title = "Privacy Policy",
                 shortBadge = "PRIVACY",
-                summary = "How PDF (AIO) v5.3.0 processes documents 100% locally, uses unencrypted Room SQLite inside Android's sandbox, and handles user-submitted feedback & GitHub updates.",
+                summary = "How PDF (AIO) v$APP_VERSION processes documents 100% locally, uses unencrypted Room SQLite inside Android's sandbox, and handles user-submitted feedback & GitHub updates.",
                 effectiveDate = EFFECTIVE_DATE,
                 lastUpdated = LAST_UPDATED,
                 sections = listOf(

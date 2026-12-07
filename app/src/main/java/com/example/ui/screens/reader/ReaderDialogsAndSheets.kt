@@ -10,6 +10,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.filled.*
@@ -24,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -368,25 +372,73 @@ fun ShareOptionsBottomSheet(
     annotationCount: Int,
     hasWatermark: Boolean,
     isPreparingShare: Boolean,
+    isPdf: Boolean = !doc.filePath.endsWith(".txt", ignoreCase = true) && !doc.title.endsWith(".txt", ignoreCase = true),
+    errorMessage: String? = null,
     onDismiss: () -> Unit,
     onSelectOption: (ShareCoordinator.ShareOption, customName: String?) -> Unit
 ) {
-    var showCustomInput by remember { mutableStateOf(false) }
-    var customFileName by remember(doc.id, doc.title) {
-        mutableStateOf(doc.title.removeSuffix(".pdf").removeSuffix(".PDF"))
+    val fileExt = if (isPdf) "pdf" else "txt"
+    val cleanDisplayBase = remember(doc.id, doc.title) {
+        val raw = doc.title.trim()
+        when {
+            raw.endsWith(".pdf", ignoreCase = true) -> raw.dropLast(4)
+            raw.endsWith(".txt", ignoreCase = true) -> raw.dropLast(4)
+            else -> raw
+        }.trim().ifBlank { "Document" }
     }
-    val customValidation = remember(customFileName) {
-        StorageRenameCoordinator.validateFileName(customFileName)
+    var showCustomInput by remember { mutableStateOf(false) }
+    var customFileName by remember(doc.id, cleanDisplayBase) {
+        mutableStateOf(
+            StorageRenameCoordinator.sanitizeForStorageFileName(cleanDisplayBase, fallback = "Document")
+        )
+    }
+    val customValidation = remember(customFileName, isPdf) {
+        val candidate = if (!isPdf) {
+            customFileName.trim().let {
+                if (it.endsWith(".txt", ignoreCase = true)) it.dropLast(4) else it
+            }
+        } else {
+            customFileName
+        }
+        StorageRenameCoordinator.validateFileName(candidate)
+    }
+    val previewFileName = remember(customValidation, isPdf) {
+        if (customValidation is StorageRenameCoordinator.ValidationResult.Valid) {
+            if (isPdf) {
+                customValidation.fullFileName
+            } else {
+                val base = customValidation.fullFileName.let {
+                    if (it.endsWith(".pdf", ignoreCase = true)) it.dropLast(4) else it
+                }
+                "$base.txt"
+            }
+        } else {
+            null
+        }
+    }
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scrollState = rememberScrollState()
+
+    LaunchedEffect(showCustomInput) {
+        if (showCustomInput) {
+            kotlinx.coroutines.delay(80)
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
     }
 
     ModalBottomSheet(
         onDismissRequest = { if (!isPreparingShare) onDismiss() },
+        sheetState = sheetState,
         containerColor = AcrobatDarkSurfaceElevated,
         modifier = Modifier.testTag("share_options_sheet")
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(scrollState)
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -402,8 +454,8 @@ fun ShareOptionsBottomSheet(
                     )
                     Text(
                         text = buildString {
-                            append("${doc.title}.pdf")
-                            if (annotationCount > 0 || hasWatermark) {
+                            append("$cleanDisplayBase.$fileExt")
+                            if (isPdf && (annotationCount > 0 || hasWatermark)) {
                                 append(" • Includes ")
                                 if (annotationCount > 0) append("$annotationCount annotations")
                                 if (annotationCount > 0 && hasWatermark) append(" & ")
@@ -421,66 +473,129 @@ fun ShareOptionsBottomSheet(
                 }
             }
 
+            if (!errorMessage.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFFEF4444).copy(alpha = 0.14f),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = Color(0xFFF87171),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = errorMessage,
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+
             HorizontalDivider(color = AcrobatDarkBorder)
 
             ShareOptionCard(
-                icon = Icons.Default.PictureAsPdf,
-                accentColor = CrimsonPrimary,
-                title = "1. Share as PDF (With Filename)",
-                subtitle = "Shares \"${doc.title}.pdf\" with all annotations and watermarks preserved.",
+                icon = if (isPdf) Icons.Default.PictureAsPdf else Icons.Default.Description,
+                accentColor = if (isPdf) CrimsonPrimary else Color(0xFF38BDF8),
+                title = "1. Share with Original Name",
+                subtitle = if (isPdf) {
+                    "Shares \"$cleanDisplayBase.pdf\" with all annotations and watermarks preserved."
+                } else {
+                    "Shares \"$cleanDisplayBase.txt\" with its original filename."
+                },
                 tag = "share_opt_pdf_original",
                 enabled = !isPreparingShare,
                 onClick = { onSelectOption(ShareCoordinator.ShareOption.PDF_ORIGINAL_NAME, null) }
             )
 
-            ShareOptionCard(
-                icon = Icons.Default.Description,
-                accentColor = Color(0xFF38BDF8),
-                title = "2. Share as TXT",
-                subtitle = "Extracts readable text to \"${doc.title}.txt\". Images, scans & layout formatting are omitted.",
-                tag = "share_opt_txt",
-                enabled = !isPreparingShare,
-                onClick = { onSelectOption(ShareCoordinator.ShareOption.TXT_PLAIN, null) }
-            )
+            if (isPdf) {
+                ShareOptionCard(
+                    icon = Icons.Default.Description,
+                    accentColor = Color(0xFF38BDF8),
+                    title = "2. Share as TXT",
+                    subtitle = "Extracts readable text to \"$cleanDisplayBase.txt\".",
+                    tag = "share_opt_txt",
+                    enabled = !isPreparingShare,
+                    onClick = { onSelectOption(ShareCoordinator.ShareOption.TXT_PLAIN, null) }
+                )
 
-            ShareOptionCard(
-                icon = Icons.AutoMirrored.Filled.Article,
-                accentColor = Color(0xFF10B981),
-                title = "3. Share as DOCX",
-                subtitle = "Exports \"${doc.title}.docx\" with editable paragraphs. Complex multi-column layouts may simplify.",
-                tag = "share_opt_docx",
-                enabled = !isPreparingShare,
-                onClick = { onSelectOption(ShareCoordinator.ShareOption.DOCX_WORD, null) }
-            )
+                ShareOptionCard(
+                    icon = Icons.Default.Image,
+                    accentColor = Color(0xFFF59E0B),
+                    title = "3. Share as Image (PNG)",
+                    subtitle = "Renders the page as a crisp high-resolution PNG image.",
+                    tag = "share_opt_image",
+                    enabled = !isPreparingShare,
+                    onClick = { onSelectOption(ShareCoordinator.ShareOption.IMAGE_PNG, null) }
+                )
 
+                ShareOptionCard(
+                    icon = Icons.AutoMirrored.Filled.Article,
+                    accentColor = Color(0xFF10B981),
+                    title = "4. Share as DOCX",
+                    subtitle = "Exports \"$cleanDisplayBase.docx\" with editable paragraphs.",
+                    tag = "share_opt_docx",
+                    enabled = !isPreparingShare,
+                    onClick = { onSelectOption(ShareCoordinator.ShareOption.DOCX_WORD, null) }
+                )
+            }
+
+            val customNumber = if (isPdf) "5" else "2"
             ShareOptionCard(
                 icon = Icons.Default.DriveFileRenameOutline,
                 accentColor = Color(0xFFA855F7),
-                title = "4. Share as PDF With Custom Filename",
-                subtitle = "Enter a custom filename before opening Android share chooser.",
+                title = "$customNumber. Change Name & Share",
+                subtitle = "Rename \"$cleanDisplayBase.$fileExt\" for sharing without modifying your original file.",
                 tag = "share_opt_pdf_custom",
                 enabled = !isPreparingShare,
                 onClick = { showCustomInput = !showCustomInput }
             )
 
             if (showCustomInput) {
+                val submitCustomShare = {
+                    if (!isPreparingShare && customValidation is StorageRenameCoordinator.ValidationResult.Valid) {
+                        onSelectOption(ShareCoordinator.ShareOption.PDF_CUSTOM_NAME, customFileName.trim())
+                    }
+                }
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = AcrobatDarkSurface,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFA855F7).copy(alpha = 0.5f)),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFA855F7).copy(alpha = 0.6f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedTextField(
                             value = customFileName,
                             onValueChange = { customFileName = it },
                             singleLine = true,
-                            label = { Text("Custom PDF Filename") },
-                            suffix = { Text(".pdf", color = AcrobatTextMuted) },
+                            label = { Text(if (isPdf) "New PDF Filename" else "New Text Filename") },
+                            suffix = { Text(".$fileExt", color = AcrobatTextMuted) },
                             isError = customValidation is StorageRenameCoordinator.ValidationResult.Invalid,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { submitCustomShare() }),
+                            trailingIcon = {
+                                if (customFileName.isNotEmpty()) {
+                                    IconButton(onClick = { customFileName = "" }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Clear,
+                                            contentDescription = "Clear filename",
+                                            tint = AcrobatTextMuted,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            },
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = AcrobatTextPrimary,
                                 unfocusedTextColor = AcrobatTextPrimary,
@@ -494,8 +609,17 @@ fun ShareOptionsBottomSheet(
                         if (customValidation is StorageRenameCoordinator.ValidationResult.Invalid) {
                             Text(
                                 text = customValidation.reason,
-                                color = Color(0xFFEF4444),
+                                color = Color(0xFFF87171),
                                 fontSize = 11.sp
+                            )
+                        } else if (previewFileName != null) {
+                            Text(
+                                text = "Will share as: $previewFileName",
+                                color = Color(0xFF10B981),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Row(
@@ -503,14 +627,32 @@ fun ShareOptionsBottomSheet(
                             horizontalArrangement = Arrangement.End
                         ) {
                             Button(
-                                onClick = {
-                                    onSelectOption(ShareCoordinator.ShareOption.PDF_CUSTOM_NAME, customFileName)
-                                },
+                                onClick = submitCustomShare,
                                 enabled = !isPreparingShare && customValidation is StorageRenameCoordinator.ValidationResult.Valid,
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFA855F7)),
-                                modifier = Modifier.testTag("share_custom_confirm_button")
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("share_custom_confirm_button")
                             ) {
-                                Text("Share Custom PDF", fontWeight = FontWeight.Bold)
+                                if (isPreparingShare) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Share,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Text(
+                                    text = if (isPdf) "Share Custom PDF" else "Share Custom TXT",
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }

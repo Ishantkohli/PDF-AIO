@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.acrobatreader.hptwqz"
     minSdk = 24
     targetSdk = 36
-    versionCode = 530
-    versionName = "5.3.0"
+    versionCode = 540
+    versionName = "5.4.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

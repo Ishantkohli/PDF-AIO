@@ -3,6 +3,8 @@ package com.example.ui.screens.scanner
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
+import android.util.Size
 import android.widget.Toast
 import androidx.exifinterface.media.ExifInterface
 import androidx.camera.core.Camera
@@ -11,6 +13,8 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.RepeatMode
@@ -118,6 +122,9 @@ fun CameraXDocumentCaptureView(
     var isAudioCueEnabled by remember { mutableStateOf(true) }
     var wasStableLocked by remember { mutableStateOf(false) }
     val audioCuePlayer = remember { ScannerAudioCuePlayer() }
+    val latestAutoCapture by rememberUpdatedState(isAutoCaptureEnabled)
+    val latestOnImageCaptured by rememberUpdatedState(onImageCaptured)
+    val polyPath = remember { Path() }
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) {
@@ -158,27 +165,47 @@ fun CameraXDocumentCaptureView(
 
         val outFile = createTempCaptureFile()
         val outputOptions = ImageCapture.OutputFileOptions.Builder(outFile).build()
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        val previewSnapshot = previewContainerSize
+        val analysisSnapshot = lastAnalysisSize
         capture.takePicture(
             outputOptions,
-            ContextCompat.getMainExecutor(context),
+            mainExecutor,
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                     isCapturingNow = false
-                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     stabilityTracker.reset()
-                    // Convert preview-mapped quad into saved JPEG sensor photo coordinates using EXIF-oriented bounds
-                    val resolvedPhotoQuad = quadHint?.let { pq ->
-                        val photoBounds = readCapturedImageBounds(outFile, lastAnalysisSize)
-                        DocumentEdgeDetector.mapPreviewQuadToSensorPhoto(
-                            previewQuad = pq,
+                    if (quadHint == null) {
+                        latestOnImageCaptured(Uri.fromFile(outFile), null)
+                    } else if (!analysisExecutor.isShutdown) {
+                        // Decode EXIF/bounds off the Main thread to keep shutter response instant
+                        analysisExecutor.execute {
+                            val photoBounds = readCapturedImageBounds(outFile, analysisSnapshot)
+                            val resolvedPhotoQuad = DocumentEdgeDetector.mapPreviewQuadToSensorPhoto(
+                                previewQuad = quadHint,
+                                photoWidth = photoBounds.width,
+                                photoHeight = photoBounds.height,
+                                previewWidth = previewSnapshot.width,
+                                previewHeight = previewSnapshot.height,
+                                zoomRatio = 1f
+                            )
+                            mainExecutor.execute {
+                                latestOnImageCaptured(Uri.fromFile(outFile), resolvedPhotoQuad)
+                            }
+                        }
+                    } else {
+                        val photoBounds = readCapturedImageBounds(outFile, analysisSnapshot)
+                        val resolvedPhotoQuad = DocumentEdgeDetector.mapPreviewQuadToSensorPhoto(
+                            previewQuad = quadHint,
                             photoWidth = photoBounds.width,
                             photoHeight = photoBounds.height,
-                            previewWidth = previewContainerSize.width,
-                            previewHeight = previewContainerSize.height,
+                            previewWidth = previewSnapshot.width,
+                            previewHeight = previewSnapshot.height,
                             zoomRatio = 1f
                         )
+                        latestOnImageCaptured(Uri.fromFile(outFile), resolvedPhotoQuad)
                     }
-                    onImageCaptured(Uri.fromFile(outFile), resolvedPhotoQuad)
                 }
 
                 override fun onError(exception: ImageCaptureException) {
@@ -206,13 +233,18 @@ fun CameraXDocumentCaptureView(
         }
     }
 
-    val pulseTransition = rememberInfiniteTransition(label = "reticlePulse")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "pulseAlpha"
-    )
+    val hasDetectedQuad = quadState.smoothedQuad != null && hasCameraPermission && cameraProviderError == null
+    val pulseAlpha = if (hasDetectedQuad) {
+        val pulseTransition = rememberInfiniteTransition(label = "reticlePulse")
+        pulseTransition.animateFloat(
+            initialValue = 0.62f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(tween(850), RepeatMode.Reverse),
+            label = "pulseAlpha"
+        ).value
+    } else {
+        1.0f
+    }
 
     Column(
         modifier = modifier
@@ -366,7 +398,8 @@ fun CameraXDocumentCaptureView(
                     factory = { ctx ->
                         val previewView = PreviewView(ctx).apply {
                             scaleType = PreviewView.ScaleType.FILL_CENTER
-                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                            // Hardware SurfaceView path cuts GPU copy overhead and preview latency
+                            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
                         }
                         val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                         cameraProviderFuture.addListener({
@@ -376,22 +409,54 @@ fun CameraXDocumentCaptureView(
                                     it.setSurfaceProvider(previewView.surfaceProvider)
                                 }
                                 val imgCapture = ImageCapture.Builder()
-                                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                                     .build()
+                                val analysisResolutionSelector = ResolutionSelector.Builder()
+                                    .setResolutionStrategy(
+                                        ResolutionStrategy(
+                                            Size(640, 480),
+                                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                        )
+                                    )
+                                    .build()
+                                var lastAnalyzedMs = 0L
+                                var lastPostedHadQuad = false
+                                var lastPostedHint = ""
+                                var lastPostedStable = false
                                 val imgAnalysis = ImageAnalysis.Builder()
+                                    .setResolutionSelector(analysisResolutionSelector)
                                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                     .build()
                                     .also { analysis ->
                                         analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                                             try {
+                                                // Throttle edge analysis to ~8 FPS (120ms) for smooth viewfinder & cool CPU
+                                                val nowMs = SystemClock.elapsedRealtime()
+                                                if (nowMs - lastAnalyzedMs < 120L) return@setAnalyzer
+                                                lastAnalyzedMs = nowMs
+
                                                 val rot = ((imageProxy.imageInfo.rotationDegrees % 360) + 360) % 360
                                                 val dispW = if (rot == 90 || rot == 270) imageProxy.height else imageProxy.width
                                                 val dispH = if (rot == 90 || rot == 270) imageProxy.width else imageProxy.height
                                                 val det = DocumentEdgeDetector.detectFromImageProxy(imageProxy)
-                                                val update = stabilityTracker.update(det, isAutoCaptureEnabled)
-                                                previewView.post {
-                                                    lastAnalysisSize = IntSize(dispW.coerceAtLeast(1), dispH.coerceAtLeast(1))
-                                                    quadState = update
+                                                val update = stabilityTracker.update(det, latestAutoCapture)
+                                                val hasQuad = update.smoothedQuad != null
+                                                val unchangedEmpty = !hasQuad && !lastPostedHadQuad &&
+                                                    update.hintText == lastPostedHint &&
+                                                    update.isStable == lastPostedStable &&
+                                                    !update.shouldAutoCapture
+                                                if (!unchangedEmpty) {
+                                                    lastPostedHadQuad = hasQuad
+                                                    lastPostedHint = update.hintText
+                                                    lastPostedStable = update.isStable
+                                                    val safeW = dispW.coerceAtLeast(1)
+                                                    val safeH = dispH.coerceAtLeast(1)
+                                                    previewView.post {
+                                                        if (lastAnalysisSize.width != safeW || lastAnalysisSize.height != safeH) {
+                                                            lastAnalysisSize = IntSize(safeW, safeH)
+                                                        }
+                                                        quadState = update
+                                                    }
                                                 }
                                             } catch (_: Exception) {
                                             } finally {
@@ -455,13 +520,12 @@ fun CameraXDocumentCaptureView(
                     val pBr = Offset(q.bottomRight.x * w, q.bottomRight.y * h)
                     val pBl = Offset(q.bottomLeft.x * w, q.bottomLeft.y * h)
 
-                    val polyPath = Path().apply {
-                        moveTo(pTl.x, pTl.y)
-                        lineTo(pTr.x, pTr.y)
-                        lineTo(pBr.x, pBr.y)
-                        lineTo(pBl.x, pBl.y)
-                        close()
-                    }
+                    polyPath.reset()
+                    polyPath.moveTo(pTl.x, pTl.y)
+                    polyPath.lineTo(pTr.x, pTr.y)
+                    polyPath.lineTo(pBr.x, pBr.y)
+                    polyPath.lineTo(pBl.x, pBl.y)
+                    polyPath.close()
                     val overlayColor = if (quadState.isStable) AdfEmerald else AdfElectricCyan
                     drawPath(polyPath, color = overlayColor.copy(alpha = 0.18f * pulseAlpha))
                     // Dark outer outline keeps detected polygon legible over bright white paper
@@ -475,11 +539,18 @@ fun CameraXDocumentCaptureView(
                         color = overlayColor.copy(alpha = pulseAlpha),
                         style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
-                    listOf(pTl, pTr, pBr, pBl).forEach { pt ->
-                        drawCircle(color = Color(0xCC070A10), radius = 15f, center = pt)
-                        drawCircle(color = Color.White, radius = 12f, center = pt)
-                        drawCircle(color = overlayColor, radius = 8f, center = pt)
-                    }
+                    drawCircle(color = Color(0xCC070A10), radius = 15f, center = pTl)
+                    drawCircle(color = Color.White, radius = 12f, center = pTl)
+                    drawCircle(color = overlayColor, radius = 8f, center = pTl)
+                    drawCircle(color = Color(0xCC070A10), radius = 15f, center = pTr)
+                    drawCircle(color = Color.White, radius = 12f, center = pTr)
+                    drawCircle(color = overlayColor, radius = 8f, center = pTr)
+                    drawCircle(color = Color(0xCC070A10), radius = 15f, center = pBr)
+                    drawCircle(color = Color.White, radius = 12f, center = pBr)
+                    drawCircle(color = overlayColor, radius = 8f, center = pBr)
+                    drawCircle(color = Color(0xCC070A10), radius = 15f, center = pBl)
+                    drawCircle(color = Color.White, radius = 12f, center = pBl)
+                    drawCircle(color = overlayColor, radius = 8f, center = pBl)
                 } else {
                     val arm = 36f
                     val stroke = 6f

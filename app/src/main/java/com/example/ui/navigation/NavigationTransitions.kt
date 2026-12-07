@@ -21,8 +21,7 @@ import com.example.ui.AppScreen
 
 /**
  * Centralized Material 3 Compose Navigation Animation specs for PDF (AIO).
- * Provides smooth shared-axis transitions between the Legal/Terms gate,
- * the in-app Legal & Privacy Center, and the main document library & PDF viewer.
+ * Uses snappy sub-300ms shared-axis transitions tuned for 30/60/120Hz responsiveness.
  */
 object NavigationTransitions {
 
@@ -42,7 +41,8 @@ object NavigationTransitions {
         AppScreen.SCANNER,
         AppScreen.TOOLS,
         AppScreen.PAGE_MANAGER,
-        AppScreen.PDF_DIFF
+        AppScreen.PDF_DIFF,
+        AppScreen.PRIVATE_VAULT
     )
 
     /**
@@ -50,39 +50,35 @@ object NavigationTransitions {
      * (`requiresLegalConsent == true`) and the main document viewer workspace (`false`).
      */
     fun legalConsentToMainSpec(): AnimatedContentTransitionScope<Boolean>.() -> ContentTransform = {
-        val enteringMainWorkspace = targetState == false
+        val enteringMainWorkspace = !targetState
         if (enteringMainWorkspace) {
             (
-                fadeIn(animationSpec = tween(durationMillis = 420, delayMillis = 50, easing = FastOutSlowInEasing)) +
-                    slideInVertically(animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing)) { height ->
-                        (height * 0.06f).toInt()
+                fadeIn(animationSpec = tween(durationMillis = 260, delayMillis = 30, easing = FastOutSlowInEasing)) +
+                    slideInVertically(animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)) { height ->
+                        (height * 0.05f).toInt()
                     } +
                     scaleIn(
-                        initialScale = 0.96f,
-                        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing)
+                        initialScale = 0.97f,
+                        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
                     )
                 ) togetherWith (
-                fadeOut(animationSpec = tween(durationMillis = 260, easing = FastOutLinearInEasing)) +
-                    slideOutVertically(animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing)) { height ->
-                        -(height * 0.04f).toInt()
-                    } +
-                    scaleOut(
-                        targetScale = 1.02f,
-                        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)
-                    )
+                fadeOut(animationSpec = tween(durationMillis = 180, easing = FastOutLinearInEasing)) +
+                    slideOutVertically(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)) { height ->
+                        -(height * 0.03f).toInt()
+                    }
                 ) using SizeTransform(clip = false)
         } else {
             (
-                fadeIn(animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing)) +
-                    scaleIn(initialScale = 1.02f, animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing))
-                ) togetherWith fadeOut(animationSpec = tween(durationMillis = 220, easing = FastOutLinearInEasing)) using
+                fadeIn(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)) +
+                    scaleIn(initialScale = 1.02f, animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing))
+                ) togetherWith fadeOut(animationSpec = tween(durationMillis = 160, easing = FastOutLinearInEasing)) using
                 SizeTransform(clip = false)
         }
     }
 
     /**
-     * Directional transition spec across all [AppScreen] destinations, ensuring smooth
-     * forward/back shared-axis navigation between Terms/Settings, Home, and the PDF Reader.
+     * Directional transition spec across all [AppScreen] destinations, ensuring snappy
+     * forward/back shared-axis navigation between tabs, Private Vault, and the PDF Reader.
      */
     fun appScreenSpec(): AnimatedContentTransitionScope<AppScreen>.() -> ContentTransform = {
         val enteringDetailOrViewer = targetState in DETAIL_AND_VIEWER_SCREENS && initialState !in DETAIL_AND_VIEWER_SCREENS
@@ -92,38 +88,38 @@ object NavigationTransitions {
         when {
             enteringDetailOrViewer || switchingDetailOrViewer -> {
                 (
-                    fadeIn(animationSpec = tween(durationMillis = 340, delayMillis = 40, easing = FastOutSlowInEasing)) +
-                        slideInHorizontally(animationSpec = tween(durationMillis = 340, easing = FastOutSlowInEasing)) { width ->
-                            (width * 0.14f).toInt()
+                    fadeIn(animationSpec = tween(durationMillis = 220, delayMillis = 20, easing = FastOutSlowInEasing)) +
+                        slideInHorizontally(animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)) { width ->
+                            (width * 0.12f).toInt()
                         } +
-                        scaleIn(initialScale = 0.97f, animationSpec = tween(durationMillis = 340, easing = FastOutSlowInEasing))
+                        scaleIn(initialScale = 0.98f, animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing))
                     ) togetherWith (
-                    fadeOut(animationSpec = tween(durationMillis = 220, easing = FastOutLinearInEasing)) +
-                        slideOutHorizontally(animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing)) { width ->
-                            -(width * 0.08f).toInt()
+                    fadeOut(animationSpec = tween(durationMillis = 160, easing = FastOutLinearInEasing)) +
+                        slideOutHorizontally(animationSpec = tween(durationMillis = 210, easing = FastOutSlowInEasing)) { width ->
+                            -(width * 0.06f).toInt()
                         }
                     ) using SizeTransform(clip = false)
             }
             returningFromDetailOrViewer -> {
                 (
-                    fadeIn(animationSpec = tween(durationMillis = 320, delayMillis = 40, easing = FastOutSlowInEasing)) +
-                        slideInHorizontally(animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing)) { width ->
-                            -(width * 0.08f).toInt()
+                    fadeIn(animationSpec = tween(durationMillis = 210, delayMillis = 20, easing = FastOutSlowInEasing)) +
+                        slideInHorizontally(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)) { width ->
+                            -(width * 0.06f).toInt()
                         }
                     ) togetherWith (
-                    fadeOut(animationSpec = tween(durationMillis = 220, easing = FastOutLinearInEasing)) +
-                        slideOutHorizontally(animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing)) { width ->
-                            (width * 0.14f).toInt()
+                    fadeOut(animationSpec = tween(durationMillis = 160, easing = FastOutLinearInEasing)) +
+                        slideOutHorizontally(animationSpec = tween(durationMillis = 210, easing = FastOutSlowInEasing)) { width ->
+                            (width * 0.12f).toInt()
                         } +
-                        scaleOut(targetScale = 0.97f, animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing))
+                        scaleOut(targetScale = 0.98f, animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing))
                     ) using SizeTransform(clip = false)
             }
             else -> {
-                // Smooth crossfade + subtle scale for top-level bottom bar destinations
+                // Fast crossfade + subtle scale for top-level bottom bar destinations
                 (
-                    fadeIn(animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)) +
-                        scaleIn(initialScale = 0.985f, animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing))
-                    ) togetherWith fadeOut(animationSpec = tween(durationMillis = 180, easing = FastOutLinearInEasing)) using
+                    fadeIn(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)) +
+                        scaleIn(initialScale = 0.99f, animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing))
+                    ) togetherWith fadeOut(animationSpec = tween(durationMillis = 140, easing = FastOutLinearInEasing)) using
                     SizeTransform(clip = false)
             }
         }
@@ -136,36 +132,36 @@ object NavigationTransitions {
         val isOpeningDetail = targetState != null
         if (isOpeningDetail) {
             (
-                fadeIn(animationSpec = tween(durationMillis = 300, delayMillis = 30, easing = FastOutSlowInEasing)) +
-                    slideInHorizontally(animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing)) { width ->
-                        (width * 0.12f).toInt()
+                fadeIn(animationSpec = tween(durationMillis = 220, delayMillis = 20, easing = FastOutSlowInEasing)) +
+                    slideInHorizontally(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)) { width ->
+                        (width * 0.10f).toInt()
                     }
                 ) togetherWith (
-                fadeOut(animationSpec = tween(durationMillis = 200, easing = FastOutLinearInEasing)) +
-                    slideOutHorizontally(animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)) { width ->
-                        -(width * 0.06f).toInt()
+                fadeOut(animationSpec = tween(durationMillis = 150, easing = FastOutLinearInEasing)) +
+                    slideOutHorizontally(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)) { width ->
+                        -(width * 0.05f).toInt()
                     }
                 ) using SizeTransform(clip = false)
         } else {
             (
-                fadeIn(animationSpec = tween(durationMillis = 280, delayMillis = 30, easing = FastOutSlowInEasing)) +
-                    slideInHorizontally(animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)) { width ->
-                        -(width * 0.06f).toInt()
+                fadeIn(animationSpec = tween(durationMillis = 200, delayMillis = 20, easing = FastOutSlowInEasing)) +
+                    slideInHorizontally(animationSpec = tween(durationMillis = 210, easing = FastOutSlowInEasing)) { width ->
+                        -(width * 0.05f).toInt()
                     }
                 ) togetherWith (
-                fadeOut(animationSpec = tween(durationMillis = 200, easing = FastOutLinearInEasing)) +
-                    slideOutHorizontally(animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)) { width ->
-                        (width * 0.12f).toInt()
+                fadeOut(animationSpec = tween(durationMillis = 150, easing = FastOutLinearInEasing)) +
+                    slideOutHorizontally(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)) { width ->
+                        (width * 0.10f).toInt()
                     }
                 ) using SizeTransform(clip = false)
         }
     }
 
     fun bottomBarEnter(): EnterTransition =
-        slideInVertically(animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)) { it } +
-            fadeIn(animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing))
+        slideInVertically(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)) { it } +
+            fadeIn(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing))
 
     fun bottomBarExit(): ExitTransition =
-        slideOutVertically(animationSpec = tween(durationMillis = 220, easing = FastOutLinearInEasing)) { it } +
-            fadeOut(animationSpec = tween(durationMillis = 180, easing = FastOutLinearInEasing))
+        slideOutVertically(animationSpec = tween(durationMillis = 160, easing = FastOutLinearInEasing)) { it } +
+            fadeOut(animationSpec = tween(durationMillis = 140, easing = FastOutLinearInEasing))
 }

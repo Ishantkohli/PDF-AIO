@@ -29,7 +29,11 @@ class UpdateCheckAlarmReceiver : BroadcastReceiver() {
             val pendingResult = goAsync()
             CoroutineScope(Dispatchers.IO).launch {
                 try {
-                    UpdateManager.checkForUpdates(context.applicationContext)
+                    UpdateManager.checkForUpdates(
+                        context = context.applicationContext,
+                        customOwner = UpdateManager.DEFAULT_GITHUB_OWNER,
+                        customRepo = UpdateManager.DEFAULT_GITHUB_REPO
+                    )
                 } catch (e: Exception) {
                     Log.w(TAG, "Background update check failed: ${e.message}")
                 } finally {

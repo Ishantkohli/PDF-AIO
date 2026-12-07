@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.theme.AppThemeStyle
 import com.example.ui.theme.ThemeManager
 import com.example.ui.theme.*
@@ -37,7 +38,7 @@ fun ThemeSelectorDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val activeTheme by ThemeManager.currentTheme.collectAsState()
+    val activeTheme by ThemeManager.currentTheme.collectAsStateWithLifecycle()
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
