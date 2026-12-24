@@ -68,7 +68,8 @@ object DocumentConverterEngine {
         pageIndices: List<Int>? = null
     ): List<File> = withContext(Dispatchers.IO) {
         val outputFiles = mutableListOf<File>()
-        val exportDir = File(context.cacheDir, "pdf_images_${System.currentTimeMillis()}").apply { mkdirs() }
+        val stagingRoot = File(context.cacheDir, "share_staging").apply { if (!exists()) mkdirs() }
+        val exportDir = File(stagingRoot, "pdf_images_${System.currentTimeMillis()}").apply { mkdirs() }
         val ext = if (outputFormat == Bitmap.CompressFormat.PNG) "png" else "jpg"
 
         var pfd: ParcelFileDescriptor? = null

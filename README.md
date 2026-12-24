@@ -2,7 +2,7 @@
 
 <img src="https://share.creavite.co/6afaeb45d7ebcdd466ab4285.gif" alt="PDF (AIO) animated banner" width="100%">
 
-# PDF (AIO) — v5.4.0
+# PDF (AIO) — v5.5.0
 
 ### 100% Local, Offline-First Android PDF Reader, Scanner, Editor & Document Suite
 
@@ -26,7 +26,8 @@ You may install and use the official pre-built **PDF (AIO)** application for its
 **PDF (AIO)** processes every document entirely on your Android device:
 
 - **100% On-Device Document Processing:** Reading, text selection, annotations, redaction, scanning, format conversion, compression, page management, and PDF comparison execute locally without internet connectivity or document uploads.
-- **No AI / No ML / No Analytics:** Zero cloud AI APIs, zero offline machine-learning models, zero analytics SDKs, zero Firebase/Supabase backends, and `android:allowBackup="false"`.
+- **No Cloud AI / No Analytics / No Cloud Doc Storage:** Zero cloud AI APIs, zero analytics/crash SDKs, zero ad SDKs, and `android:allowBackup="false"`. Optional release push notifications use **Firebase Cloud Messaging** (`firebase-messaging`) solely for app update alerts, and OCR uses **on-device ML Kit text recognition** completely offline.
+- **Protected PDF Unlock & Biometric Quick Open:** Opens password-protected PDFs with a modal prompt before entering the reader while keeping the original file encrypted. Supports native password-enabled `PdfRenderer` on API 35+ / SDK Ext S≥13, isolated `noBackupFilesDir/protected_session/` fallback on older Android versions, optional opt-in per-document Android Keystore AES-256-GCM biometric quick unlock, configurable auto-lock timer, and `FLAG_SECURE` / Recents privacy curtain controls in **Security & Privacy → Protected PDFs**.
 - **Transparent Optional Network Features:**
   - **GitHub Releases Updater:** Queries `ishantkohli/PDF-AIO` on GitHub Releases at startup, via an 8-hour periodic background alarm (`UpdateCheckAlarmReceiver`), or when you tap **Check For Update**, downloading `.apk` releases strictly over HTTPS (`usesCleartextTraffic="false"`).
   - **Feedback Form & Local Drafts:** Stores local feedback drafts in `SharedPreferences` (`user_feedback_records`) and submits explicitly entered feedback fields over HTTPS via ShipMyForm when you tap **Submit Feedback to Developer**, with honest failure reporting plus **Retry Send**, **Email App**, **Edit**, and **Delete** controls.
@@ -34,7 +35,7 @@ You may install and use the official pre-built **PDF (AIO)** application for its
 
 ---
 
-## Key Features (v5.4.0)
+## Key Features (v5.5.0)
 
 - **High-Clarity PDF Reader & Pure Viewer Mode**
   - Text-aware PDF rendering via Android `PdfRenderer` + Apache `PDFBox-Android`.
@@ -67,7 +68,7 @@ You may install and use the official pre-built **PDF (AIO)** application for its
 - **PDF & Office Processing:** Apache PDFBox-Android (Apache-2.0), Android `PdfRenderer`, local OOXML `.docx` & `.txt` engines
 - **Camera & Imaging:** AndroidX CameraX, local pixel/edge processing (`DocumentEdgeDetector`)
 - **Local Persistence:** Room SQLite (`pdf_aio.db`, schema v2, `MIGRATION_1_2`), Android `SharedPreferences`
-- **Build Configuration:** Gradle Kotlin DSL (`minSdk 24`, `targetSdk 36`, `versionCode 540`, `versionName "5.4.0"`)
+- **Build Configuration:** Gradle Kotlin DSL (`minSdk 24`, `targetSdk 36`, `versionCode 550`, `versionName "5.5.0"`)
 
 ---
 

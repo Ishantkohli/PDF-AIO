@@ -19,14 +19,19 @@ import com.example.data.pdf.DocumentConverterEngine
 import com.example.data.pdf.PdfAcroFormEngine
 import com.example.data.pdf.PdfBoxVectorEngine
 import com.example.data.pdf.PdfCompressorEngine
+import com.example.data.pdf.PdfEncryptionDetector
 import com.example.data.pdf.PdfExportEngine
 import com.example.data.pdf.PdfPageNumberingEngine
 import com.example.data.pdf.PdfRedactionEngine
+import com.example.data.pdf.PdfRendererAdapter
 import com.example.data.pdf.PdfRendererManager
 import com.example.data.pdf.PdfSecurityEngine
 import com.example.data.pdf.PdfTextLayoutEngine
 import com.example.data.pdf.SampleDocumentGenerator
 import com.example.data.pdf.ShareCoordinator
+import com.example.data.security.ProtectedPdfKeystoreStore
+import com.example.data.security.ProtectedPdfPreferences
+import com.example.data.security.ProtectedSessionManager
 import com.example.data.vault.VaultCryptoEngine
 import com.example.data.vault.VaultPreferences
 import kotlinx.coroutines.CancellationException
@@ -59,8 +64,20 @@ enum class AppScreen {
     FEEDBACK,
     TXT_VIEWER,
     LEGAL_CENTER,
-    PRIVATE_VAULT
+    PRIVATE_VAULT,
+    SECURITY_PRIVACY
 }
+
+data class PendingUnlockRequest(
+    val doc: DocumentEntity,
+    val docKey: String,
+    val docKeyHash: String,
+    val fileName: String,
+    val navigateAfter: AppScreen = AppScreen.READER,
+    val isVerifying: Boolean = false,
+    val errorMessage: String? = null,
+    val hasSavedBiometricCredential: Boolean = false
+)
 
 enum class AnnotationTool {
     NONE,
@@ -520,9 +537,309 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     private val _acroFormDraftValues = MutableStateFlow<Map<String, String>>(emptyMap())
     val acroFormDraftValues: StateFlow<Map<String, String>> = _acroFormDraftValues.asStateFlow()
 
+    // --- Password-Protected PDF Unlock & Session State ---
+    private val unlockMutex = Mutex()
+
+    private val _pendingUnlockRequest = MutableStateFlow<PendingUnlockRequest?>(null)
+    val pendingUnlockRequest: StateFlow<PendingUnlockRequest?> = _pendingUnlockRequest.asStateFlow()
+
+    private val _lockedDocKeys = MutableStateFlow<Set<String>>(emptySet())
+    val lockedDocKeys: StateFlow<Set<String>> = _lockedDocKeys.asStateFlow()
+
+    val activeProtectedSession: StateFlow<ProtectedSessionManager.SessionSnapshot?> =
+        ProtectedSessionManager.session
+
+    private fun docKeyFor(doc: DocumentEntity): String =
+        doc.filePath.ifBlank { doc.uriString }
+
+    fun activeSessionPassword(doc: DocumentEntity?): String? {
+        if (doc == null) return null
+        return ProtectedSessionManager.getActivePasswordFor(docKeyFor(doc))
+    }
+
+    fun activeReadableFile(doc: DocumentEntity): File {
+        val temp = ProtectedSessionManager.getActiveTempFileFor(docKeyFor(doc))
+        return if (temp != null && temp.exists() && temp.length() > 0L) temp else File(doc.filePath)
+    }
+
+    fun probeDocumentLocked(key: String, filePath: String, uriString: String = "") {
+        if (key.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val locked = if (filePath.isNotBlank()) {
+                val f = File(filePath)
+                if (f.exists() && f.canRead()) {
+                    PdfEncryptionDetector.probeLockedBadge(context, f)
+                } else {
+                    false
+                }
+            } else if (uriString.startsWith("content://")) {
+                runCatching {
+                    PdfEncryptionDetector.probeUri(context, Uri.parse(uriString)) ==
+                        PdfEncryptionDetector.ProtectionStatus.PASSWORD_REQUIRED
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+            _lockedDocKeys.update { current ->
+                if (locked) current + key else current - key
+            }
+        }
+    }
+
+    private fun markDocumentLockedState(key: String, filePath: String?, isLocked: Boolean) {
+        if (!filePath.isNullOrBlank()) {
+            val f = File(filePath)
+            if (isLocked) PdfEncryptionDetector.markEncrypted(f) else PdfEncryptionDetector.markUnencrypted(f)
+        }
+        _lockedDocKeys.update { current ->
+            if (isLocked) current + key else current - key
+        }
+    }
+
+    fun clearPendingUnlockError() {
+        _pendingUnlockRequest.update { it?.copy(errorMessage = null) }
+    }
+
+    fun setPendingUnlockError(message: String) {
+        _pendingUnlockRequest.update { it?.copy(isVerifying = false, errorMessage = message) }
+    }
+
+    fun dismissPendingUnlock() {
+        _pendingUnlockRequest.value = null
+    }
+
+    fun forgetSavedCredentialForPending() {
+        val req = _pendingUnlockRequest.value ?: return
+        ProtectedPdfKeystoreStore.removeCredentialByHash(getApplication(), req.docKeyHash)
+        _pendingUnlockRequest.update {
+            it?.copy(hasSavedBiometricCredential = false, errorMessage = null)
+        }
+        _statusMessage.value = "Removed saved biometric unlock for \"${req.fileName}\"."
+    }
+
+    fun lockActiveProtectedDocument(message: String? = "Protected PDF locked.") {
+        val wasActive = ProtectedSessionManager.isAnySessionActive()
+        ProtectedSessionManager.lockNow()
+        if (wasActive) {
+            viewModelScope.launch {
+                clearActiveDocumentSession()
+                if (!message.isNullOrBlank()) {
+                    _statusMessage.value = message
+                }
+            }
+        }
+    }
+
+    fun verifyAndUnlockPending(
+        exactPassword: String,
+        onVerified: ((docKeyHash: String, displayLabel: String, verifiedPassword: String) -> Unit)? = null
+    ) {
+        val req = _pendingUnlockRequest.value ?: return
+        if (req.isVerifying) return
+        if (exactPassword.isEmpty()) {
+            setPendingUnlockError("Enter the PDF password to continue.")
+            return
+        }
+        viewModelScope.launch {
+            unlockMutex.withLock {
+                _pendingUnlockRequest.update { it?.copy(isVerifying = true, errorMessage = null) }
+                val context = getApplication<Application>()
+                val sourceFile = File(req.doc.filePath)
+                val inspectRes = PdfSecurityEngine.verifyPasswordAndInspect(context, sourceFile, exactPassword)
+                if (inspectRes.isFailure) {
+                    val err = inspectRes.exceptionOrNull() as? PdfSecurityEngine.PdfUnlockError
+                        ?: PdfSecurityEngine.PdfUnlockError.CorruptedPdf
+                    _pendingUnlockRequest.update {
+                        it?.copy(isVerifying = false, errorMessage = err.userMessage)
+                    }
+                    return@withLock
+                }
+                val verified = inspectRes.getOrThrow()
+                val opened = openWithVerifiedPassword(
+                    doc = req.doc,
+                    exactPassword = exactPassword,
+                    verifiedInfo = verified,
+                    navigateAfter = req.navigateAfter
+                )
+                if (opened) {
+                    _pendingUnlockRequest.value = null
+                    onVerified?.invoke(req.docKeyHash, req.fileName, exactPassword)
+                }
+            }
+        }
+    }
+
+    fun unlockPendingWithBiometricPassword(exactPassword: String) {
+        val req = _pendingUnlockRequest.value ?: return
+        if (req.isVerifying) return
+        viewModelScope.launch {
+            unlockMutex.withLock {
+                _pendingUnlockRequest.update { it?.copy(isVerifying = true, errorMessage = null) }
+                val context = getApplication<Application>()
+                val sourceFile = File(req.doc.filePath)
+                val inspectRes = PdfSecurityEngine.verifyPasswordAndInspect(context, sourceFile, exactPassword)
+                if (inspectRes.isFailure) {
+                    val rawErr = inspectRes.exceptionOrNull()
+                    if (rawErr is PdfSecurityEngine.PdfUnlockError.IncorrectPassword) {
+                        // Saved password no longer matches the PDF — invalidate unusable credential cleanly.
+                        ProtectedPdfKeystoreStore.removeCredentialByHash(context, req.docKeyHash)
+                        _pendingUnlockRequest.update {
+                            it?.copy(
+                                isVerifying = false,
+                                hasSavedBiometricCredential = false,
+                                errorMessage = PdfSecurityEngine.PdfUnlockError.PasswordChanged.userMessage
+                            )
+                        }
+                    } else {
+                        val mapped = PdfSecurityEngine.mapUnlockThrowable(rawErr ?: Exception())
+                        _pendingUnlockRequest.update {
+                            it?.copy(isVerifying = false, errorMessage = mapped.userMessage)
+                        }
+                    }
+                    return@withLock
+                }
+                val verified = inspectRes.getOrThrow()
+                val opened = openWithVerifiedPassword(
+                    doc = req.doc,
+                    exactPassword = exactPassword,
+                    verifiedInfo = verified,
+                    navigateAfter = req.navigateAfter
+                )
+                if (opened) {
+                    _pendingUnlockRequest.value = null
+                }
+            }
+        }
+    }
+
+    private suspend fun openWithVerifiedPassword(
+        doc: DocumentEntity,
+        exactPassword: String,
+        verifiedInfo: PdfSecurityEngine.VerifiedPdfInfo,
+        navigateAfter: AppScreen
+    ): Boolean {
+        val context = getApplication<Application>()
+        val originalFile = File(doc.filePath)
+        val docKey = docKeyFor(doc)
+        var legacyTemp: File? = null
+        val manager: PdfRendererManager? = withContext(Dispatchers.IO) {
+            rendererManager?.close()
+            rendererManager = null
+
+            // Prefer Tier 1 / Tier 2 native password-enabled PdfRenderer (ZERO temp files on disk)
+            val nativeAttempt = if (PdfRendererAdapter.supportsNativePasswordLoading()) {
+                runCatching {
+                    PdfRendererManager(
+                        file = originalFile,
+                        password = exactPassword,
+                        isLegacyDecryptedFallback = false
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            if (nativeAttempt != null) {
+                nativeAttempt
+            } else {
+                // Tier 3 isolated fallback inside noBackupFilesDir/protected_session/
+                val sessionFile = ProtectedSessionManager.createIsolatedSessionFile(context, "open")
+                val decRes = PdfSecurityEngine.decryptToSessionFile(
+                    context = context,
+                    sourceFile = originalFile,
+                    exactPassword = exactPassword,
+                    sessionFile = sessionFile
+                )
+                if (decRes.isFailure) {
+                    val err = decRes.exceptionOrNull() as? PdfSecurityEngine.PdfUnlockError
+                        ?: PdfSecurityEngine.PdfUnlockError.TempFileFailed
+                    withContext(Dispatchers.Main) {
+                        _pendingUnlockRequest.update {
+                            it?.copy(isVerifying = false, errorMessage = err.userMessage)
+                        }
+                    }
+                    return@withContext null
+                }
+                legacyTemp = sessionFile
+                runCatching {
+                    PdfRendererManager(
+                        file = sessionFile,
+                        password = null,
+                        isLegacyDecryptedFallback = true
+                    )
+                }.onFailure {
+                    PdfSecurityEngine.bestEffortOverwriteAndDelete(sessionFile)
+                    legacyTemp = null
+                }.getOrNull()
+            }
+        }
+
+        if (manager == null) {
+            _pendingUnlockRequest.update {
+                if (it?.errorMessage != null) it.copy(isVerifying = false)
+                else it?.copy(isVerifying = false, errorMessage = PdfSecurityEngine.PdfUnlockError.TempFileFailed.userMessage)
+            }
+            return false
+        }
+
+        ProtectedSessionManager.startSession(
+            docKey = docKey,
+            originalPath = originalFile.absolutePath,
+            displayTitle = doc.title,
+            exactPassword = exactPassword,
+            permissions = verifiedInfo.permissions,
+            renderTier = manager.renderTier,
+            legacyTempFile = legacyTemp
+        )
+        ProtectedSessionManager.registerScreenOffReceiver(context)
+
+        val updatedDoc = if (doc.pageCount != manager.pageCount && manager.pageCount > 0) {
+            doc.copy(pageCount = manager.pageCount).also {
+                withContext(Dispatchers.IO) { runCatching { dao.updateDocument(it) } }
+            }
+        } else doc
+
+        rendererManager = manager
+        _currentDocument.value = updatedDoc
+        _totalPages.value = manager.pageCount
+        _currentPage.value = updatedDoc.lastReadPage.coerceIn(0, (manager.pageCount - 1).coerceAtLeast(0))
+        _colorFilter.value = updatedDoc.colorFilter
+        _readingMode.value = updatedDoc.readingMode
+        _currentScreen.value = navigateAfter
+        _pageBitmaps.value = emptyMap()
+        _currentPageTextLayout.value = null
+        _acroFormState.value = PdfAcroFormEngine.AcroFormDocumentState()
+        _acroFormDraftValues.value = emptyMap()
+        pageLayoutCache.clear()
+        cachedLayoutFileKey = "${originalFile.absolutePath}_${originalFile.lastModified()}_protected"
+        annotationMutex.withLock {
+            undoStack.clear()
+            redoStack.clear()
+            syncUndoRedoFlags()
+        }
+
+        loadAnnotationsForDoc(updatedDoc.id)
+        observeBookmarksForDoc(updatedDoc.id)
+        loadAcroFormFields(originalFile)
+        withContext(Dispatchers.IO) {
+            dao.updateProgress(updatedDoc.id, _currentPage.value)
+        }
+
+        renderPage(_currentPage.value)
+        if (_currentPage.value + 1 < manager.pageCount) renderPage(_currentPage.value + 1)
+        loadPageTextLayout(_currentPage.value)
+        return true
+    }
+
     fun loadAcroFormFields(file: File) {
         viewModelScope.launch(Dispatchers.IO) {
-            val state = PdfAcroFormEngine.inspectAcroForm(getApplication(), file)
+            val doc = _currentDocument.value
+            val pwd = activeSessionPassword(doc).orEmpty()
+            val readable = if (doc != null && File(doc.filePath).absolutePath == file.absolutePath) {
+                activeReadableFile(doc)
+            } else file
+            val state = PdfAcroFormEngine.inspectAcroForm(getApplication(), readable, password = pwd)
             withContext(Dispatchers.Main) {
                 if (_currentDocument.value?.filePath == file.absolutePath) {
                     _acroFormState.value = state
@@ -542,8 +859,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val sourceFile = File(doc.filePath)
+            val pwd = activeSessionPassword(doc).orEmpty()
             val tempOut = File(context.cacheDir, "acro_reset_${doc.id}_${System.currentTimeMillis()}.pdf")
-            val ok = PdfAcroFormEngine.resetAcroFormValues(context, sourceFile, tempOut)
+            val ok = PdfAcroFormEngine.resetAcroFormValues(context, sourceFile, tempOut, password = pwd)
             if (ok) {
                 withContext(Dispatchers.Main) {
                     // Reload defaults cleanly into draft map
@@ -552,8 +870,10 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 rendererManager = null
                 val committed = PdfBoxVectorEngine.commitTempFileAtomically(tempOut, sourceFile)
                 if (committed) {
-                    val freshState = PdfAcroFormEngine.inspectAcroForm(context, sourceFile)
-                    val newManager = runCatching { PdfRendererManager(sourceFile) }.getOrNull()
+                    val freshState = PdfAcroFormEngine.inspectAcroForm(context, sourceFile, password = pwd)
+                    val newManager = runCatching {
+                        PdfRendererManager(sourceFile, password = pwd.ifEmpty { null })
+                    }.getOrNull()
                     val updatedDoc = doc.copy(fileSizeBytes = sourceFile.length())
                     dao.updateDocument(updatedDoc)
                     withContext(Dispatchers.Main) {
@@ -794,9 +1114,18 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun extractPdfPageText(file: File, pageIndex: Int): String {
         return try {
-            val cacheKey = "${file.absolutePath}_${file.lastModified()}"
+            val doc = _currentDocument.value
+            val pwd = activeSessionPassword(doc)
+            val readable = if (doc != null && File(doc.filePath).absolutePath == file.absolutePath) {
+                activeReadableFile(doc)
+            } else file
+            if (!pwd.isNullOrEmpty() && readable == file) {
+                // Native PDFBox extraction when file is encrypted in-place
+                return PdfTextLayoutEngine.extractPageLayout(getApplication(), file, pageIndex, password = pwd).fullText
+            }
+            val cacheKey = "${readable.absolutePath}_${readable.lastModified()}"
             if (cachedExtractedPath != cacheKey) {
-                cachedExtractedPages = com.example.data.pdf.PdfTextExtractor.extractPages(file)
+                cachedExtractedPages = com.example.data.pdf.PdfTextExtractor.extractPages(readable)
                 cachedExtractedPath = cacheKey
             }
             cachedExtractedPages.getOrNull(pageIndex)?.fullText ?: ""
@@ -822,17 +1151,77 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         setCurrentPage(results[prevIdx])
     }
 
-    fun openDocument(doc: DocumentEntity) {
+    fun openDocument(doc: DocumentEntity, navigateAfter: AppScreen = AppScreen.READER) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                rendererManager?.close()
-                rendererManager = null
-            }
-
             val file = File(doc.filePath)
             if (!file.exists()) {
                 _statusMessage.value = "Document file not found"
                 return@launch
+            }
+
+            val docKey = docKeyFor(doc)
+            val encStatus = withContext(Dispatchers.IO) {
+                PdfEncryptionDetector.detectProtection(getApplication(), file)
+            }
+            when (encStatus) {
+                PdfEncryptionDetector.ProtectionStatus.MISSING_FILE -> {
+                    _statusMessage.value = PdfSecurityEngine.PdfUnlockError.MissingFile.userMessage
+                    return@launch
+                }
+                PdfEncryptionDetector.ProtectionStatus.CORRUPTED -> {
+                    _statusMessage.value = PdfSecurityEngine.PdfUnlockError.CorruptedPdf.userMessage
+                    return@launch
+                }
+                PdfEncryptionDetector.ProtectionStatus.UNSUPPORTED_ENCRYPTION -> {
+                    _statusMessage.value = PdfSecurityEngine.PdfUnlockError.UnsupportedEncryption.userMessage
+                    return@launch
+                }
+                PdfEncryptionDetector.ProtectionStatus.PASSWORD_REQUIRED -> {
+                    markDocumentLockedState(docKey, doc.filePath, isLocked = true)
+                    val activePwd = ProtectedSessionManager.getActivePasswordFor(docKey)
+                    val activePerms = ProtectedSessionManager.getActivePermissionsFor(docKey)
+                    if (activePwd == null || activePerms == null) {
+                        // Terminate any prior protected session before prompting for a different PDF.
+                        ProtectedSessionManager.lockNow()
+                        val hash = ProtectedPdfKeystoreStore.computeDocKeyHash(docKey)
+                        val hasSaved = ProtectedPdfKeystoreStore.hasCredentialByHash(getApplication(), hash)
+                        _pendingUnlockRequest.value = PendingUnlockRequest(
+                            doc = doc,
+                            docKey = docKey,
+                            docKeyHash = hash,
+                            fileName = doc.title.ifBlank { file.nameWithoutExtension }.let {
+                                if (it.endsWith(".pdf", ignoreCase = true)) it else "$it.pdf"
+                            },
+                            navigateAfter = navigateAfter,
+                            isVerifying = false,
+                            errorMessage = null,
+                            hasSavedBiometricCredential = hasSaved
+                        )
+                        return@launch
+                    }
+                    // Already unlocked in memory for this exact document
+                    openWithVerifiedPassword(
+                        doc = doc,
+                        exactPassword = activePwd,
+                        verifiedInfo = PdfSecurityEngine.VerifiedPdfInfo(
+                            pageCount = doc.pageCount,
+                            isEncrypted = true,
+                            permissions = activePerms
+                        ),
+                        navigateAfter = navigateAfter
+                    )
+                    return@launch
+                }
+                else -> {
+                    // Unencrypted or owner-restricted-only PDF: lock any prior protected session.
+                    markDocumentLockedState(docKey, doc.filePath, isLocked = false)
+                    ProtectedSessionManager.lockNow()
+                }
+            }
+
+            withContext(Dispatchers.IO) {
+                rendererManager?.close()
+                rendererManager = null
             }
 
             try {
@@ -843,7 +1232,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 _currentPage.value = doc.lastReadPage.coerceIn(0, (manager.pageCount - 1).coerceAtLeast(0))
                 _colorFilter.value = doc.colorFilter
                 _readingMode.value = doc.readingMode
-                _currentScreen.value = AppScreen.READER
+                _currentScreen.value = navigateAfter
                 _pageBitmaps.value = emptyMap()
                 _currentPageTextLayout.value = null
                 _acroFormState.value = PdfAcroFormEngine.AcroFormDocumentState()
@@ -868,7 +1257,24 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 loadPageTextLayout(_currentPage.value)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                _statusMessage.value = "Failed to open PDF: ${t.localizedMessage ?: "Unsupported or invalid PDF"}"
+                val mapped = PdfSecurityEngine.mapUnlockThrowable(t)
+                if (mapped == PdfSecurityEngine.PdfUnlockError.IncorrectPassword) {
+                    markDocumentLockedState(docKey, doc.filePath, isLocked = true)
+                    val hash = ProtectedPdfKeystoreStore.computeDocKeyHash(docKey)
+                    val hasSaved = ProtectedPdfKeystoreStore.hasCredentialByHash(getApplication(), hash)
+                    _pendingUnlockRequest.value = PendingUnlockRequest(
+                        doc = doc,
+                        docKey = docKey,
+                        docKeyHash = hash,
+                        fileName = doc.title.ifBlank { file.nameWithoutExtension }.let {
+                            if (it.endsWith(".pdf", ignoreCase = true)) it else "$it.pdf"
+                        },
+                        navigateAfter = navigateAfter,
+                        hasSavedBiometricCredential = hasSaved
+                    )
+                } else {
+                    _statusMessage.value = mapped.userMessage
+                }
             }
         }
     }
@@ -877,6 +1283,8 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         val doc = _currentDocument.value ?: return
         val file = File(doc.filePath)
         if (!file.exists()) return
+        val pwd = activeSessionPassword(doc).orEmpty()
+        val readable = activeReadableFile(doc)
         val fileKey = "${file.absolutePath}_${file.lastModified()}"
         if (cachedLayoutFileKey != fileKey) {
             cachedLayoutFileKey = fileKey
@@ -889,7 +1297,12 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val layout = PdfTextLayoutEngine.extractPageLayout(getApplication(), file, pageIndex)
+            val layout = PdfTextLayoutEngine.extractPageLayout(
+                context = getApplication(),
+                pdfFile = readable,
+                pageIndex = pageIndex,
+                password = if (readable == file) pwd else ""
+            )
             pageLayoutCache[pageIndex] = layout
             if (_currentPage.value == pageIndex) {
                 _currentPageTextLayout.value = layout
@@ -897,7 +1310,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importPdfFromUri(uri: Uri, explicitMimeType: String? = null) {
+    fun importPdfFromUri(uri: Uri, explicitMimeType: String? = null, navigateAfter: AppScreen = AppScreen.READER) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             try {
@@ -950,6 +1363,16 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 try {
+                    val availableBytes = runCatching {
+                        android.os.StatFs(docsDir.absolutePath).availableBytes
+                    }.getOrDefault(Long.MAX_VALUE)
+                    if (availableBytes < 16L * 1024L * 1024L) {
+                        withContext(Dispatchers.Main) {
+                            _statusMessage.value = PdfSecurityEngine.PdfUnlockError.InsufficientStorage.userMessage
+                        }
+                        return@launch
+                    }
+
                     context.contentResolver.openInputStream(uri)?.use { input ->
                         FileOutputStream(destFile).use { output ->
                             input.copyTo(output)
@@ -957,8 +1380,14 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     if (destFile.exists() && destFile.length() > 0) {
-                        val pages = countPdfPagesSafely(destFile)
-                        if (pages <= 0) {
+                        val encStatus = PdfEncryptionDetector.detectProtection(context, destFile)
+                        val isPasswordRequired = encStatus == PdfEncryptionDetector.ProtectionStatus.PASSWORD_REQUIRED
+                        val pages = if (isPasswordRequired) {
+                            0
+                        } else {
+                            countPdfPagesSafely(destFile)
+                        }
+                        if (!isPasswordRequired && pages <= 0) {
                             runCatching { destFile.delete() }
                             withContext(Dispatchers.Main) {
                                 _statusMessage.value = "PDF contains no readable pages."
@@ -975,8 +1404,11 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                             sourceUri = externalSourceUri
                         )
                         val id = dao.insertDocument(newDoc)
+                        if (isPasswordRequired) {
+                            markDocumentLockedState(destFile.absolutePath, destFile.absolutePath, isLocked = true)
+                        }
                         withContext(Dispatchers.Main) {
-                            openDocument(newDoc.copy(id = id))
+                            openDocument(newDoc.copy(id = id), navigateAfter = navigateAfter)
                         }
                     } else {
                         runCatching { if (destFile.exists()) destFile.delete() }
@@ -991,8 +1423,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                val mapped = PdfSecurityEngine.mapUnlockThrowable(t)
                 withContext(Dispatchers.Main) {
-                    _statusMessage.value = "Could not open PDF: file may be password protected or corrupted."
+                    _statusMessage.value = mapped.userMessage
                 }
             }
         }
@@ -1162,6 +1595,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             }
             dao.clearAllAnnotationsForDoc(doc.id)
             dao.deleteDocument(doc)
+            ProtectedPdfKeystoreStore.removeCredential(getApplication(), docKeyFor(doc))
+            ProtectedSessionManager.lockIfActiveFor(docKeyFor(doc))
+            markDocumentLockedState(docKeyFor(doc), doc.filePath, isLocked = false)
             _deviceFiles.update { list ->
                 list.filterNot { item ->
                     (doc.filePath.isNotBlank() && item.path.equals(doc.filePath, ignoreCase = true)) ||
@@ -1229,6 +1665,12 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 if (matchingDoc != null) {
                     dao.clearAllAnnotationsForDoc(matchingDoc.id)
                     dao.deleteDocument(matchingDoc)
+                    ProtectedPdfKeystoreStore.removeCredential(context, docKeyFor(matchingDoc))
+                    ProtectedSessionManager.lockIfActiveFor(docKeyFor(matchingDoc))
+                }
+                if (fileItem.path.isNotBlank()) {
+                    ProtectedPdfKeystoreStore.removeCredential(context, fileItem.path)
+                    markDocumentLockedState(fileItem.path, fileItem.path, isLocked = false)
                 }
                 _deviceFiles.update { list ->
                     list.filterNot { item ->
@@ -1258,6 +1700,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun clearActiveDocumentSession() {
         rendererManager?.close()
         rendererManager = null
+        ProtectedSessionManager.lockNow()
         annotationMutex.withLock {
             undoStack.clear()
             redoStack.clear()
@@ -1593,7 +2036,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 annotations = _currentAnnotations.value,
                 activeWatermark = _activeWatermark.value,
                 customPdfName = customPdfName,
-                pageIndex = pageIdx
+                pageIndex = pageIdx,
+                sessionPassword = activeSessionPassword(doc),
+                decryptedSessionFile = ProtectedSessionManager.getActiveTempFileFor(docKeyFor(doc))
             )
             onResult(res)
         }
@@ -1620,7 +2065,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                         annotations = savedAnnotations,
                         activeWatermark = if (_currentDocument.value?.id == doc.id) _activeWatermark.value else null,
                         customPdfName = customName,
-                        pageIndex = doc.lastReadPage.coerceAtLeast(0)
+                        pageIndex = doc.lastReadPage.coerceAtLeast(0),
+                        sessionPassword = activeSessionPassword(doc),
+                        decryptedSessionFile = ProtectedSessionManager.getActiveTempFileFor(docKeyFor(doc))
                     )
                 }
                 deviceFile != null -> {
@@ -1632,7 +2079,8 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                         isPdf = deviceFile.fileType == com.example.data.local.DeviceFileType.PDF,
                         option = option,
                         customName = customName,
-                        pageIndex = 0
+                        pageIndex = 0,
+                        sessionPassword = ProtectedSessionManager.getActivePasswordForPath(deviceFile.path)
                     )
                 }
                 else -> Result.failure(IllegalStateException("No document selected to share."))
@@ -1649,7 +2097,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 doc = doc,
                 option = ShareCoordinator.ShareOption.PDF_ORIGINAL_NAME,
                 annotations = _currentAnnotations.value,
-                activeWatermark = _activeWatermark.value
+                activeWatermark = _activeWatermark.value,
+                sessionPassword = activeSessionPassword(doc),
+                decryptedSessionFile = ProtectedSessionManager.getActiveTempFileFor(docKeyFor(doc))
             )
             res.onSuccess { prepared ->
                 _statusMessage.value = "PDF ready: ${prepared.displayName}"
@@ -2936,6 +3386,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                             )
                             inserted.copy(id = dao.insertDocument(inserted))
                         }
+                        markDocumentLockedState(directFile.absolutePath, directFile.absolutePath, isLocked = true)
                         withContext(Dispatchers.Main) {
                             _statusMessage.value = "Password set (AES-256) on \"${updatedDoc.title}.pdf\""
                             onDone(Result.success(updatedDoc))
@@ -2968,6 +3419,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 val id = dao.insertDocument(newDoc)
                 val saved = newDoc.copy(id = id)
+                markDocumentLockedState(outFile.absolutePath, outFile.absolutePath, isLocked = true)
                 withContext(Dispatchers.Main) {
                     _statusMessage.value = "Password-protected PDF saved: ${saved.title}.pdf"
                     onDone(Result.success(saved))
@@ -3512,7 +3964,8 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun onAppBackgrounded() {
+    fun onAppBackgrounded(isChangingConfigurations: Boolean = false) {
+        ProtectedSessionManager.onAppBackgrounded(getApplication(), isChangingConfigurations)
         if (!_isVaultUnlocked.value) return
         val timeoutSec = VaultPreferences.getAutoLockSeconds(getApplication())
         if (timeoutSec == VaultPreferences.AUTO_LOCK_IMMEDIATE) {
@@ -3523,6 +3976,13 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppForegrounded() {
+        val protectedExpired = ProtectedSessionManager.onAppForegrounded(getApplication())
+        if (protectedExpired) {
+            viewModelScope.launch {
+                clearActiveDocumentSession()
+                _statusMessage.value = "Protected PDF locked automatically."
+            }
+        }
         if (!_isVaultUnlocked.value) return
         val bgAt = vaultBackgroundTimestampMs
         if (bgAt > 0L) {
@@ -3811,6 +4271,8 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         rendererManager?.close()
         ttsManager.shutdown()
+        ProtectedSessionManager.lockNow()
+        ProtectedSessionManager.unregisterScreenOffReceiver(getApplication())
         VaultCryptoEngine.wipeFileSecurely(_activeVaultEphemeralFile.value)
         VaultCryptoEngine.wipeEphemeralDirectory(getApplication())
     }

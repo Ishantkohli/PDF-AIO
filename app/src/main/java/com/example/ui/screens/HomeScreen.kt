@@ -101,7 +101,8 @@ data class UnifiedDocItem(
     val originalDoc: DocumentEntity? = null,
     val deviceFile: DeviceFileItem? = null,
     val formattedSize: String = "",
-    val formattedDate: String = ""
+    val formattedDate: String = "",
+    val isPasswordProtected: Boolean = false
 )
 
 private enum class LibrarySortOption(val label: String) {
@@ -122,6 +123,8 @@ fun HomeScreen(
     val deviceFiles by viewModel.deviceFiles.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanningDeviceFiles.collectAsStateWithLifecycle()
     val showFpsHud by viewModel.showFpsHud.collectAsStateWithLifecycle()
+    val lockedDocKeys by viewModel.lockedDocKeys.collectAsStateWithLifecycle()
+    val securityPrefs by com.example.data.security.ProtectedPdfPreferences.state.collectAsStateWithLifecycle()
     val activeThemeStyle by ThemeManager.currentTheme.collectAsStateWithLifecycle()
     val isLiquidTheme = activeThemeStyle == AppThemeStyle.LIQUID_GLASS || activeThemeStyle == AppThemeStyle.FROSTED_CRYSTAL
 
@@ -282,7 +285,7 @@ fun HomeScreen(
         base.toList()
     }
 
-    val unifiedDocs = remember(documents, deviceFiles) {
+    val unifiedDocs = remember(documents, deviceFiles, lockedDocKeys) {
         val dateFormatter = SimpleDateFormat("MMM d, yyyy", Locale.getDefault())
         val list = ArrayList<UnifiedDocItem>(documents.size + deviceFiles.size)
         val seenTitles = HashSet<String>(documents.size * 2 + 16)
@@ -293,6 +296,7 @@ fun HomeScreen(
             val fmtDate = if (doc.lastOpenedTimestamp > 0L) dateFormatter.format(Date(doc.lastOpenedTimestamp)) else ""
             val docIsPdf = !doc.filePath.endsWith(".txt", ignoreCase = true) &&
                 !doc.title.endsWith(".txt", ignoreCase = true)
+            val lockKey = doc.filePath.ifBlank { doc.uriString }
             list.add(
                 UnifiedDocItem(
                     id = "db_${doc.id}",
@@ -308,7 +312,8 @@ fun HomeScreen(
                     fileType = if (docIsPdf) DeviceFileType.PDF else DeviceFileType.TEXT,
                     originalDoc = doc,
                     formattedSize = fmtSize,
-                    formattedDate = fmtDate
+                    formattedDate = fmtDate,
+                    isPasswordProtected = docIsPdf && lockedDocKeys.contains(lockKey)
                 )
             )
         }
@@ -317,6 +322,7 @@ fun HomeScreen(
             if (seenTitles.add(file.title.lowercase(Locale.ROOT))) {
                 val fmtSize = if (file.sizeBytes > 0L) Formatter.formatShortFileSize(context, file.sizeBytes) else ""
                 val fmtDate = if (file.dateModified > 0L) dateFormatter.format(Date(file.dateModified)) else ""
+                val lockKey = file.path.ifBlank { file.uri.toString() }
                 list.add(
                     UnifiedDocItem(
                         id = "dev_${file.id}",
@@ -332,7 +338,8 @@ fun HomeScreen(
                         fileType = file.fileType,
                         deviceFile = file,
                         formattedSize = fmtSize,
-                        formattedDate = fmtDate
+                        formattedDate = fmtDate,
+                        isPasswordProtected = file.fileType == DeviceFileType.PDF && lockedDocKeys.contains(lockKey)
                     )
                 )
             }
@@ -1049,6 +1056,16 @@ fun HomeScreen(
                     ) { item ->
                         val docId = item.originalDoc?.id
                         val isCardSelected = docId != null && selectedDocIds.contains(docId)
+                        if (item.isPdf) {
+                            val probeKey = item.originalDoc?.let { it.filePath.ifBlank { it.uriString } }
+                                ?: item.deviceFile?.let { it.path.ifBlank { it.uri.toString() } }
+                                ?: ""
+                            val probePath = item.originalDoc?.filePath ?: item.deviceFile?.path.orEmpty()
+                            val probeUri = item.originalDoc?.uriString ?: item.deviceFile?.uri?.toString().orEmpty()
+                            LaunchedEffect(probeKey, item.sizeBytes, item.dateModified) {
+                                viewModel.probeDocumentLocked(probeKey, probePath, probeUri)
+                            }
+                        }
                         UnifiedDocumentCard(
                             doc = item,
                             context = context,
@@ -1131,7 +1148,11 @@ fun HomeScreen(
                                 deleteConfirmDoc = item
                             },
                             onPreviewFirstPage = {
-                                previewDoc = item
+                                if (item.isPasswordProtected && securityPrefs.hideProtectedThumbnailsEnabled) {
+                                    viewModel.postStatusMessage("Thumbnail hidden for password-protected PDF. Tap to unlock.")
+                                } else {
+                                    previewDoc = item
+                                }
                             }
                         )
                     }
@@ -1683,15 +1704,23 @@ fun UnifiedDocumentCard(
                     .size(46.dp)
                     .clip(DocThumbShape)
                     .background(badgeColor.copy(alpha = 0.14f))
-                    .border(1.dp, badgeColor.copy(alpha = 0.28f), DocThumbShape)
+                    .border(1.dp, if (doc.isPasswordProtected) Color(0xFF10B981).copy(alpha = 0.6f) else badgeColor.copy(alpha = 0.28f), DocThumbShape)
                     .clickable(enabled = doc.isPdf && !isSelectionMode) { onPreviewFirstPage() },
                 contentAlignment = Alignment.Center
             ) {
-                when (doc.fileType) {
-                    DeviceFileType.PDF -> {
+                when {
+                    doc.isPasswordProtected -> {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Password-protected PDF",
+                            tint = Color(0xFF10B981),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    doc.fileType == DeviceFileType.PDF -> {
                         AdfIcon.PdfDoc(size = 28.dp, primaryColor = AdfCoral, accentColor = Color.White)
                     }
-                    DeviceFileType.TEXT -> {
+                    doc.fileType == DeviceFileType.TEXT -> {
                         AdfIcon.FileOpen(size = 26.dp, primaryColor = Color(0xFF8B5CF6), accentColor = Color.White)
                     }
                     else -> {
@@ -1733,6 +1762,32 @@ fun UnifiedDocumentCard(
                             color = badgeColor,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                         )
+                    }
+                    if (doc.isPasswordProtected) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = Color(0xFF10B981).copy(alpha = 0.16f),
+                            modifier = Modifier.testTag("doc_locked_badge_${doc.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = "Locked",
+                                    tint = Color(0xFF10B981),
+                                    modifier = Modifier.size(9.dp)
+                                )
+                                Text(
+                                    text = "LOCKED",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp, fontWeight = FontWeight.ExtraBold),
+                                    color = Color(0xFF10B981)
+                                )
+                            }
+                        }
                     }
                     if (doc.originalDoc != null && doc.folderCategory.isNotBlank() && doc.folderCategory != "General") {
                         Spacer(modifier = Modifier.width(4.dp))

@@ -80,12 +80,294 @@ object PdfSecurityEngine {
         val acroFormFieldCount: Int
     )
 
+    sealed class PdfUnlockError(val userMessage: String) : Exception(userMessage) {
+        data object IncorrectPassword : PdfUnlockError(
+            "Incorrect password. Check capitalization, spaces, and special characters."
+        )
+        data object CorruptedPdf : PdfUnlockError(
+            "This PDF appears damaged or incomplete and cannot be opened."
+        )
+        data object UnsupportedEncryption : PdfUnlockError(
+            "This PDF uses an encryption method that is not supported on this device."
+        )
+        data object InsufficientStorage : PdfUnlockError(
+            "Not enough free storage space to open this protected PDF safely."
+        )
+        data object MissingFile : PdfUnlockError(
+            "The PDF file could not be found. It may have been moved or deleted."
+        )
+        data object ExpiredPermission : PdfUnlockError(
+            "Access permission for this file expired. Please pick the PDF again."
+        )
+        data object BiometricCanceled : PdfUnlockError(
+            "Biometric unlock was canceled. You can enter the password manually."
+        )
+        data object BiometricLockout : PdfUnlockError(
+            "Too many failed biometric attempts. Enter the PDF password manually."
+        )
+        data object KeystoreInvalidated : PdfUnlockError(
+            "Saved biometric unlock was reset because device security changed. Enter the password to set it up again."
+        )
+        data object PasswordChanged : PdfUnlockError(
+            "The saved password no longer unlocks this PDF. Enter the updated password manually."
+        )
+        data object Interrupted : PdfUnlockError(
+            "Unlock was interrupted. Please try again."
+        )
+        data object TempFileFailed : PdfUnlockError(
+            "Could not prepare a secure reading session for this PDF."
+        )
+    }
+
+    data class PdfAccessPermissions(
+        val isEncrypted: Boolean = false,
+        val isOwnerUnlocked: Boolean = true,
+        val canPrint: Boolean = true,
+        val canPrintFaithful: Boolean = true,
+        val canExtractContent: Boolean = true,
+        val canExtractForAccessibility: Boolean = true,
+        val canModify: Boolean = true,
+        val canModifyAnnotations: Boolean = true,
+        val canFillInForm: Boolean = true,
+        val canAssembleDocument: Boolean = true,
+        val encryptionKeyBits: Int? = null
+    ) {
+        fun permissionSummaryBadges(): List<String> {
+            if (!isEncrypted) return emptyList()
+            val badges = mutableListOf<String>()
+            if (!canModify && !canModifyAnnotations && !canFillInForm) {
+                badges.add("Read-Only")
+            } else {
+                if (!canModify) badges.add("No Edit")
+                if (!canFillInForm) badges.add("No Forms")
+            }
+            if (!canExtractContent) badges.add("No Copy")
+            if (!canPrint) badges.add("No Print")
+            return badges
+        }
+
+        companion object {
+            val UNRESTRICTED = PdfAccessPermissions(isEncrypted = false, isOwnerUnlocked = true)
+
+            fun fromAccessPermission(
+                isEncrypted: Boolean,
+                ap: AccessPermission?,
+                encryptionKeyBits: Int?
+            ): PdfAccessPermissions {
+                if (!isEncrypted || ap == null) return UNRESTRICTED
+                return PdfAccessPermissions(
+                    isEncrypted = true,
+                    isOwnerUnlocked = ap.isOwnerPermission,
+                    canPrint = ap.canPrint(),
+                    canPrintFaithful = ap.canPrintFaithful(),
+                    canExtractContent = ap.canExtractContent(),
+                    canExtractForAccessibility = ap.canExtractForAccessibility(),
+                    canModify = ap.canModify(),
+                    canModifyAnnotations = ap.canModifyAnnotations(),
+                    canFillInForm = ap.canFillInForm(),
+                    canAssembleDocument = ap.canAssembleDocument(),
+                    encryptionKeyBits = encryptionKeyBits
+                )
+            }
+        }
+    }
+
+    data class VerifiedPdfInfo(
+        val pageCount: Int,
+        val isEncrypted: Boolean,
+        val permissions: PdfAccessPermissions
+    )
+
     data class ScrubResult(
         val outputFile: File,
         val infoCleared: Boolean,
         val xmpCleared: Boolean,
         val verifiedClean: Boolean
     )
+
+    private const val MIN_FREE_SPACE_MARGIN_BYTES = 16L * 1024L * 1024L // 16 MB safety margin
+
+    /**
+     * Verifies [exactPassword] completely on-device without trimming or modifying characters.
+     * Distinguishes wrong password, corrupted file, unsupported encryption, and missing files.
+     */
+    suspend fun verifyPasswordAndInspect(
+        context: Context,
+        file: File,
+        exactPassword: String
+    ): Result<VerifiedPdfInfo> = withContext(Dispatchers.IO) {
+        if (!file.exists() || !file.isFile) {
+            return@withContext Result.failure(PdfUnlockError.MissingFile)
+        }
+        if (file.length() == 0L) {
+            return@withContext Result.failure(PdfUnlockError.CorruptedPdf)
+        }
+        PdfBoxInitializer.ensureInitialized(context)
+        return@withContext try {
+            PDDocument.load(file, exactPassword).use { doc ->
+                val enc = doc.isEncrypted
+                val keyBits = if (enc) runCatching { doc.encryption?.length }.getOrNull() else null
+                val perms = PdfAccessPermissions.fromAccessPermission(
+                    isEncrypted = enc,
+                    ap = doc.currentAccessPermission,
+                    encryptionKeyBits = keyBits
+                )
+                Result.success(
+                    VerifiedPdfInfo(
+                        pageCount = doc.numberOfPages,
+                        isEncrypted = enc,
+                        permissions = perms
+                    )
+                )
+            }
+        } catch (t: Throwable) {
+            Result.failure(mapUnlockThrowable(t))
+        }
+    }
+
+    /**
+     * Decrypts [sourceFile] strictly into an isolated [sessionFile] under `noBackupFilesDir`.
+     * Pre-checks free disk space via StatFs, writes atomically with fsync, and never modifies
+     * the original encrypted document.
+     */
+    suspend fun decryptToSessionFile(
+        context: Context,
+        sourceFile: File,
+        exactPassword: String,
+        sessionFile: File
+    ): Result<File> = withContext(Dispatchers.IO) {
+        if (!sourceFile.exists() || !sourceFile.isFile) {
+            return@withContext Result.failure(PdfUnlockError.MissingFile)
+        }
+        val parentDir = sessionFile.parentFile ?: return@withContext Result.failure(PdfUnlockError.TempFileFailed)
+        if (!parentDir.exists() && !parentDir.mkdirs()) {
+            return@withContext Result.failure(PdfUnlockError.TempFileFailed)
+        }
+        val available = runCatching {
+            android.os.StatFs(parentDir.absolutePath).availableBytes
+        }.getOrDefault(Long.MAX_VALUE)
+        val required = sourceFile.length().coerceAtLeast(0L) + MIN_FREE_SPACE_MARGIN_BYTES
+        if (available < required) {
+            return@withContext Result.failure(PdfUnlockError.InsufficientStorage)
+        }
+
+        PdfBoxInitializer.ensureInitialized(context)
+        val tmpFile = File(parentDir, ".sess_tmp_${System.nanoTime()}.pdf")
+        return@withContext try {
+            PDDocument.load(sourceFile, exactPassword).use { doc ->
+                doc.isAllSecurityToBeRemoved = true
+                java.io.FileOutputStream(tmpFile).use { fos ->
+                    doc.save(fos)
+                    runCatching { fos.fd.sync() }
+                }
+            }
+            if (!tmpFile.exists() || tmpFile.length() < 8L || !hasPdfHeader(tmpFile)) {
+                bestEffortOverwriteAndDelete(tmpFile)
+                return@withContext Result.failure(PdfUnlockError.TempFileFailed)
+            }
+            if (sessionFile.exists()) bestEffortOverwriteAndDelete(sessionFile)
+            if (!tmpFile.renameTo(sessionFile)) {
+                tmpFile.copyTo(sessionFile, overwrite = true)
+                bestEffortOverwriteAndDelete(tmpFile)
+            }
+            Result.success(sessionFile)
+        } catch (t: Throwable) {
+            bestEffortOverwriteAndDelete(tmpFile)
+            bestEffortOverwriteAndDelete(sessionFile)
+            Result.failure(mapUnlockThrowable(t))
+        }
+    }
+
+    /**
+     * Re-encrypts [sourcePlainOrDecrypted] into [outputFile] using the exact password and
+     * original [permissions], writing atomically and validating the encrypted output header.
+     */
+    suspend fun reencryptFilePreservingPermissions(
+        context: Context,
+        sourcePlainOrDecrypted: File,
+        outputFile: File,
+        exactPassword: String,
+        permissions: PdfAccessPermissions
+    ): Result<File> = withContext(Dispatchers.IO) {
+        if (!sourcePlainOrDecrypted.exists() || sourcePlainOrDecrypted.length() == 0L) {
+            return@withContext Result.failure(PdfUnlockError.MissingFile)
+        }
+        val opts = PermissionOptions(
+            allowPrinting = permissions.canPrint,
+            allowPrintingFaithful = permissions.canPrintFaithful,
+            allowCopying = permissions.canExtractContent,
+            allowModifyingContent = permissions.canModify,
+            allowModifyAnnotations = permissions.canModifyAnnotations,
+            allowFillInForms = permissions.canFillInForm,
+            allowAssembleDocument = permissions.canAssembleDocument,
+            allowAccessibility = permissions.canExtractForAccessibility,
+            keyLengthBits = if (permissions.encryptionKeyBits == 128) 128 else 256
+        )
+        val effectiveOwner = if (permissions.isOwnerUnlocked) {
+            exactPassword
+        } else {
+            java.util.UUID.randomUUID().toString()
+        }
+        encryptPdf(
+            context = context,
+            sourceFile = sourcePlainOrDecrypted,
+            outputFile = outputFile,
+            userPassword = exactPassword,
+            ownerPassword = effectiveOwner,
+            permissions = opts
+        )
+    }
+
+    /**
+     * Best-effort overwrite & delete for isolated temporary session files.
+     * Note: Flash storage wear leveling means physical erasure cannot be guaranteed.
+     */
+    fun bestEffortOverwriteAndDelete(file: File?) {
+        if (file == null || !file.exists()) return
+        runCatching {
+            val len = file.length()
+            if (file.isFile && len in 1L..(32L * 1024L * 1024L)) {
+                java.io.RandomAccessFile(file, "rw").use { raf ->
+                    val zeros = ByteArray(minOf(8192L, len).toInt())
+                    var remaining = len
+                    raf.seek(0L)
+                    while (remaining > 0L) {
+                        val toWrite = minOf(zeros.size.toLong(), remaining).toInt()
+                        raf.write(zeros, 0, toWrite)
+                        remaining -= toWrite
+                    }
+                    runCatching { raf.fd.sync() }
+                }
+            }
+        }
+        runCatching { file.delete() }
+    }
+
+    fun mapUnlockThrowable(t: Throwable): PdfUnlockError {
+        if (t is PdfUnlockError) return t
+        val msg = t.message.orEmpty().lowercase(Locale.ROOT)
+        return when {
+            t is InvalidPasswordException -> PdfUnlockError.IncorrectPassword
+            t is SecurityException && (msg.contains("password") || msg.contains("encrypt") || msg.contains("cannot decrypt")) ->
+                PdfUnlockError.IncorrectPassword
+            t is SecurityException -> PdfUnlockError.ExpiredPermission
+            t is java.io.FileNotFoundException -> PdfUnlockError.MissingFile
+            msg.contains("unsupported") || msg.contains("security handler") || msg.contains("crypt filter") ||
+                msg.contains("unknown encryption") || msg.contains("revision") ->
+                PdfUnlockError.UnsupportedEncryption
+            msg.contains("enospc") || msg.contains("no space left") -> PdfUnlockError.InsufficientStorage
+            msg.contains("password") -> PdfUnlockError.IncorrectPassword
+            else -> PdfUnlockError.CorruptedPdf
+        }
+    }
+
+    private fun hasPdfHeader(file: File): Boolean = runCatching {
+        java.io.FileInputStream(file).use { input ->
+            val buf = ByteArray(5)
+            val read = input.read(buf)
+            read >= 4 && String(buf, 0, read, Charsets.US_ASCII).contains("%PDF")
+        }
+    }.getOrDefault(false)
 
     suspend fun encryptPdf(
         context: Context,

@@ -65,7 +65,9 @@ object ShareCoordinator {
         annotations: List<AnnotationEntity>,
         activeWatermark: DocumentConverterEngine.WatermarkOptions?,
         customPdfName: String? = null,
-        pageIndex: Int = 0
+        pageIndex: Int = 0,
+        sessionPassword: String? = null,
+        decryptedSessionFile: File? = null
     ): Result<PreparedShare> {
         val isTxt = doc.filePath.endsWith(".txt", ignoreCase = true) ||
             doc.title.endsWith(".txt", ignoreCase = true)
@@ -79,7 +81,9 @@ object ShareCoordinator {
             annotations = annotations,
             activeWatermark = activeWatermark,
             customName = customPdfName,
-            pageIndex = pageIndex
+            pageIndex = pageIndex,
+            sessionPassword = sessionPassword,
+            decryptedSessionFile = decryptedSessionFile
         )
     }
 
@@ -93,7 +97,9 @@ object ShareCoordinator {
         annotations: List<AnnotationEntity> = emptyList(),
         activeWatermark: DocumentConverterEngine.WatermarkOptions? = null,
         customName: String? = null,
-        pageIndex: Int = 0
+        pageIndex: Int = 0,
+        sessionPassword: String? = null,
+        decryptedSessionFile: File? = null
     ): Result<PreparedShare> = withContext(Dispatchers.IO) {
         cleanupExpiredStaging(context)
 
@@ -121,13 +127,36 @@ object ShareCoordinator {
         val strippedTitle = stripKnownExtension(displayTitle)
         val cleanBaseName = StorageRenameCoordinator.sanitizeForStorageFileName(strippedTitle, fallback = "Document")
 
+        val isSourceEncrypted = isPdf && PdfEncryptionDetector.detectProtection(context, sourceFile).let {
+            it == PdfEncryptionDetector.ProtectionStatus.PASSWORD_REQUIRED ||
+                it == PdfEncryptionDetector.ProtectionStatus.OWNER_RESTRICTED_ONLY
+        }
+        val effectiveDerivedSource = if (
+            isSourceEncrypted && decryptedSessionFile != null &&
+            decryptedSessionFile.exists() && decryptedSessionFile.length() > 0L
+        ) {
+            decryptedSessionFile
+        } else {
+            sourceFile
+        }
+
         return@withContext try {
             when (option) {
                 ShareOption.PDF_ORIGINAL_NAME -> {
                     if (isPdf) {
                         val fileName = "$cleanBaseName.pdf"
                         val stagedFile = File(stagingDir, fileName)
-                        val ok = writePdfForShare(context, sourceFile, stagedFile, annotations, activeWatermark)
+                        val ok = if (isSourceEncrypted && annotations.isEmpty() && activeWatermark == null) {
+                            // Keep original encrypted bytes completely untouched
+                            copyFile(sourceFile, stagedFile)
+                            stagedFile.exists() && stagedFile.length() > 0L
+                        } else if (isSourceEncrypted && sessionPassword.isNullOrEmpty() && decryptedSessionFile == null) {
+                            return@withContext Result.failure(
+                                IllegalStateException("Unlock this protected PDF before applying annotations or watermarks.")
+                            )
+                        } else {
+                            writePdfForShare(context, effectiveDerivedSource, stagedFile, annotations, activeWatermark)
+                        }
                         if (!ok || !stagedFile.exists() || stagedFile.length() == 0L) {
                             return@withContext Result.failure(IllegalStateException("Failed to prepare PDF for sharing."))
                         }
@@ -157,7 +186,16 @@ object ShareCoordinator {
                     if (isPdf) {
                         val targetName = valid.fullFileName
                         val stagedFile = File(stagingDir, targetName)
-                        val ok = writePdfForShare(context, sourceFile, stagedFile, annotations, activeWatermark)
+                        val ok = if (isSourceEncrypted && annotations.isEmpty() && activeWatermark == null) {
+                            copyFile(sourceFile, stagedFile)
+                            stagedFile.exists() && stagedFile.length() > 0L
+                        } else if (isSourceEncrypted && sessionPassword.isNullOrEmpty() && decryptedSessionFile == null) {
+                            return@withContext Result.failure(
+                                IllegalStateException("Unlock this protected PDF before applying annotations or watermarks.")
+                            )
+                        } else {
+                            writePdfForShare(context, effectiveDerivedSource, stagedFile, annotations, activeWatermark)
+                        }
                         if (!ok || !stagedFile.exists() || stagedFile.length() == 0L) {
                             return@withContext Result.failure(IllegalStateException("Failed to prepare custom-named PDF for sharing."))
                         }
@@ -179,7 +217,7 @@ object ShareCoordinator {
                     val stagedFile = File(stagingDir, fileName)
                     if (isPdf) {
                         val ok = DocumentConverterEngine.convertPdfToTxt(
-                            pdfFile = sourceFile,
+                            pdfFile = effectiveDerivedSource,
                             outputTxtFile = stagedFile,
                             docTitle = cleanBaseName,
                             context = context
@@ -205,18 +243,20 @@ object ShareCoordinator {
                     val stagedFile = File(stagingDir, fileName)
                     val renderSource: File
                     var tempExportedPdf: File? = null
+                    val renderPass: String? = if (effectiveDerivedSource == sourceFile && isSourceEncrypted) sessionPassword else null
                     if (annotations.isNotEmpty() || activeWatermark != null) {
-                        val tmp = File(stagingDir, ".tmp_img_src.pdf")
-                        val exported = writePdfForShare(context, sourceFile, tmp, annotations, activeWatermark)
-                        renderSource = if (exported && tmp.exists() && tmp.length() > 0L) tmp else sourceFile
+                        val tmp = File(context.noBackupFilesDir, "protected_session/.tmp_img_${System.nanoTime()}.pdf")
+                        tmp.parentFile?.mkdirs()
+                        val exported = writePdfForShare(context, effectiveDerivedSource, tmp, annotations, activeWatermark)
+                        renderSource = if (exported && tmp.exists() && tmp.length() > 0L) tmp else effectiveDerivedSource
                         tempExportedPdf = tmp
                     } else {
-                        renderSource = sourceFile
+                        renderSource = effectiveDerivedSource
                     }
                     val ok = try {
-                        renderPdfPageToPng(renderSource, pageIndex, stagedFile)
+                        renderPdfPageToPng(renderSource, pageIndex, stagedFile, renderPass)
                     } finally {
-                        tempExportedPdf?.delete()
+                        PdfSecurityEngine.bestEffortOverwriteAndDelete(tempExportedPdf)
                     }
                     if (!ok || !stagedFile.exists() || stagedFile.length() == 0L) {
                         return@withContext Result.failure(IllegalStateException("Failed to render PDF page as PNG image."))
@@ -232,7 +272,7 @@ object ShareCoordinator {
                     val stagedFile = File(stagingDir, fileName)
                     val ok = DocumentConverterEngine.convertPdfToWord(
                         context = context,
-                        pdfFile = sourceFile,
+                        pdfFile = effectiveDerivedSource,
                         outputDocxFile = stagedFile,
                         docTitle = cleanBaseName
                     )
@@ -343,29 +383,27 @@ object ShareCoordinator {
     private fun renderPdfPageToPng(
         pdfFile: File,
         pageIndex: Int,
-        outputPngFile: File
+        outputPngFile: File,
+        password: String? = null
     ): Boolean {
-        var pfd: ParcelFileDescriptor? = null
-        var renderer: PdfRenderer? = null
+        var adapter: PdfRendererAdapter? = null
         var bitmap: Bitmap? = null
         return try {
-            pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
-            renderer = PdfRenderer(pfd)
-            if (renderer.pageCount <= 0) return false
-            val safeIndex = pageIndex.coerceIn(0, renderer.pageCount - 1)
-            renderer.openPage(safeIndex).use { page ->
-                val baseW = page.width.coerceAtLeast(1).toFloat()
-                val baseH = page.height.coerceAtLeast(1).toFloat()
-                val scale = 2.0f.coerceAtMost(
-                    minOf(MAX_IMAGE_SHARE_DIM_PX / baseW, MAX_IMAGE_SHARE_DIM_PX / baseH)
-                )
-                val outW = (baseW * scale).toInt().coerceAtLeast(1)
-                val outH = (baseH * scale).toInt().coerceAtLeast(1)
-                bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).apply {
-                    eraseColor(Color.WHITE)
-                }
-                page.render(bitmap!!, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            adapter = PdfRendererAdapter.open(pdfFile, password = password)
+            if (adapter.pageCount <= 0) return false
+            val safeIndex = pageIndex.coerceIn(0, adapter.pageCount - 1)
+            val (rawW, rawH) = adapter.getPageSize(safeIndex)
+            val baseW = rawW.coerceAtLeast(1).toFloat()
+            val baseH = rawH.coerceAtLeast(1).toFloat()
+            val scale = 2.0f.coerceAtMost(
+                minOf(MAX_IMAGE_SHARE_DIM_PX / baseW, MAX_IMAGE_SHARE_DIM_PX / baseH)
+            )
+            val outW = (baseW * scale).toInt().coerceAtLeast(1)
+            val outH = (baseH * scale).toInt().coerceAtLeast(1)
+            bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.WHITE)
             }
+            adapter.renderPage(safeIndex, bitmap!!)
             FileOutputStream(outputPngFile).use { out ->
                 bitmap!!.compress(Bitmap.CompressFormat.PNG, 100, out)
             }
@@ -375,8 +413,7 @@ object ShareCoordinator {
             false
         } finally {
             bitmap?.recycle()
-            try { renderer?.close() } catch (_: Exception) {}
-            try { pfd?.close() } catch (_: Exception) {}
+            try { adapter?.close() } catch (_: Exception) {}
         }
     }
 

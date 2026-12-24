@@ -11,7 +11,9 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Feedback
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -64,6 +67,8 @@ fun FeedbackFormCard(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
+    var hideName by remember { mutableStateOf(false) }
+    var selectedTopic by remember { mutableStateOf("General") }
     var name by remember { mutableStateOf("") }
     var problemsFaced by remember { mutableStateOf("") }
     var updateSuggestion by remember { mutableStateOf("") }
@@ -91,10 +96,11 @@ fun FeedbackFormCard(
         }
         validationError = null
 
-        val currentName = name
-        val currentProblems = problemsFaced
-        val currentUpdate = updateSuggestion
-        val currentApp = appSuggestion
+        val currentName = if (hideName) "Anonymous" else name
+        val topicPrefix = if (selectedTopic != "General") "[$selectedTopic] " else ""
+        val currentProblems = if (problemsFaced.isNotBlank()) "$topicPrefix$problemsFaced" else ""
+        val currentUpdate = if (updateSuggestion.isNotBlank() && currentProblems.isBlank()) "$topicPrefix$updateSuggestion" else updateSuggestion
+        val currentApp = if (appSuggestion.isNotBlank() && currentProblems.isBlank() && updateSuggestion.isBlank()) "$topicPrefix$appSuggestion" else appSuggestion
         val draftId = activeDraftId
 
         if (!FeedbackDispatcher.isNetworkAvailable(context)) {
@@ -483,23 +489,106 @@ fun FeedbackFormCard(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            OutlinedTextField(
-                                value = name,
-                                onValueChange = { name = it },
-                                label = { Text("Name :", fontSize = 12.sp, color = AdfElectricCyan) },
-                                placeholder = { Text("Enter your name...", fontSize = 12.sp, color = AdfTextMuted) },
-                                singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedTextColor = AdfTextPrimary,
-                                    unfocusedTextColor = AdfTextPrimary,
-                                    focusedBorderColor = AdfElectricCyan,
-                                    unfocusedBorderColor = AdfBorderSubtle,
-                                    focusedContainerColor = if (isLiquidTheme) GlassSurfaceDark else AdfObsidianSurface,
-                                    unfocusedContainerColor = if (isLiquidTheme) GlassSurfaceDark else AdfObsidianSurface
-                                ),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth().testTag("feedback_input_name")
+                            // Topic category chips
+                            Text(
+                                text = "What are you sharing?",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AdfElectricCyan
                             )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf("General", "Question", "Next Upgrade Idea", "Bug / Problem").forEach { topic ->
+                                    FilterChip(
+                                        selected = selectedTopic == topic,
+                                        onClick = { selectedTopic = topic },
+                                        label = { Text(topic, fontSize = 11.sp) },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("feedback_topic_${topic.lowercase().replace(" ", "_").replace("/", "")}")
+                                    )
+                                }
+                            }
+
+                            // Anonymous / hide-name toggle
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (hideName) AdfEmeraldGreen.copy(alpha = 0.14f) else AdfMidnightSurface.copy(alpha = 0.5f),
+                                border = CardDefaults.outlinedCardBorder().copy(
+                                    brush = Brush.horizontalGradient(
+                                        if (hideName) listOf(AdfEmeraldGreen.copy(alpha = 0.6f), AdfElectricCyan.copy(alpha = 0.3f))
+                                        else listOf(AdfBorderSubtle, AdfBorderSubtle)
+                                    )
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.VisibilityOff,
+                                            contentDescription = "Hide my name",
+                                            tint = if (hideName) AdfEmeraldGreen else AdfTextSecondary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Column {
+                                            Text(
+                                                text = "Hide my name (Anonymous)",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White
+                                            )
+                                            Text(
+                                                text = if (hideName) "Your submission will be sent as Anonymous"
+                                                else "Optionally share your name with the developer",
+                                                fontSize = 10.sp,
+                                                color = if (hideName) AdfEmeraldGreen else AdfTextMuted
+                                            )
+                                        }
+                                    }
+                                    Switch(
+                                        checked = hideName,
+                                        onCheckedChange = { checked ->
+                                            hideName = checked
+                                            if (checked) name = ""
+                                        },
+                                        modifier = Modifier.testTag("feedback_anonymous_switch")
+                                    )
+                                }
+                            }
+
+                            AnimatedVisibility(visible = !hideName) {
+                                OutlinedTextField(
+                                    value = name,
+                                    onValueChange = { name = it },
+                                    label = { Text("Name :", fontSize = 12.sp, color = AdfElectricCyan) },
+                                    placeholder = { Text("Enter your name (optional)...", fontSize = 12.sp, color = AdfTextMuted) },
+                                    singleLine = true,
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedTextColor = AdfTextPrimary,
+                                        unfocusedTextColor = AdfTextPrimary,
+                                        focusedBorderColor = AdfElectricCyan,
+                                        unfocusedBorderColor = AdfBorderSubtle,
+                                        focusedContainerColor = if (isLiquidTheme) GlassSurfaceDark else AdfObsidianSurface,
+                                        unfocusedContainerColor = if (isLiquidTheme) GlassSurfaceDark else AdfObsidianSurface
+                                    ),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth().testTag("feedback_input_name")
+                                )
+                            }
 
                             OutlinedTextField(
                                 value = problemsFaced,

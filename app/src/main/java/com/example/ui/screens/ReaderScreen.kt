@@ -89,6 +89,8 @@ import com.example.ui.components.DigitalSignatureDialog
 import com.example.ui.components.FormFieldType
 import com.example.ui.components.FormFillOverlay
 import com.example.ui.components.PageNumberingDialog
+import com.example.ui.components.ProtectedSaveShareAction
+import com.example.ui.components.ProtectedSaveShareDialog
 import com.example.ui.components.WatermarkCustomizerDialog
 import com.example.ui.screens.reader.BookmarksBottomSheet
 import com.example.ui.screens.reader.ProviderDeniedSaveCopyDialog
@@ -214,6 +216,12 @@ fun ReaderScreen(viewModel: PdfViewModel) {
             }
         }
     }
+
+    val activeProtectedSession by viewModel.activeProtectedSession.collectAsStateWithLifecycle()
+    val isCurrentDocProtected = activeProtectedSession != null &&
+        currentDoc != null &&
+        activeProtectedSession?.originalPath == currentDoc?.filePath
+    var showProtectedSaveShareDialog by remember { mutableStateOf(false) }
 
     // 5-Option Share Sheet, Password, Delete & Bookmarks Sheet
     var showShareSheet by remember { mutableStateOf(false) }
@@ -460,9 +468,26 @@ fun ReaderScreen(viewModel: PdfViewModel) {
                                 )
                             }
 
+                            // Quick Lock button when viewing an unlocked password-protected PDF
+                            if (isCurrentDocProtected) {
+                                IconButton(
+                                    onClick = { viewModel.lockActiveProtectedDocument("Protected PDF locked.") },
+                                    modifier = Modifier.testTag("reader_lock_now_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = "Lock Protected PDF Now",
+                                        tint = Color(0xFF10B981)
+                                    )
+                                }
+                            }
+
                             // 4-Option Share Sheet Button
                             IconButton(
-                                onClick = { showShareSheet = true },
+                                onClick = {
+                                    if (isCurrentDocProtected) showProtectedSaveShareDialog = true
+                                    else showShareSheet = true
+                                },
                                 modifier = Modifier.testTag("reader_share_button")
                             ) {
                                 Icon(
@@ -3390,6 +3415,52 @@ fun ReaderScreen(viewModel: PdfViewModel) {
             onDismiss = { providerDeniedInfo = null },
             onSaveCopyAs = {
                 saveCopyLauncher.launch(denied.suggestedFileName)
+            }
+        )
+    }
+
+    // Explicit protection-preserving Save/Share dialog for active protected PDFs
+    if (showProtectedSaveShareDialog && currentDoc != null) {
+        ProtectedSaveShareDialog(
+            fileName = currentDoc!!.title,
+            permissionBadges = activeProtectedSession?.permissions?.permissionSummaryBadges().orEmpty(),
+            onDismiss = { showProtectedSaveShareDialog = false },
+            onSelectAction = { action ->
+                showProtectedSaveShareDialog = false
+                when (action) {
+                    ProtectedSaveShareAction.SHARE_ORIGINAL_ENCRYPTED -> {
+                        isPreparingShare = true
+                        viewModel.prepareShare(option = ShareCoordinator.ShareOption.PDF_ORIGINAL_NAME) { result ->
+                            isPreparingShare = false
+                            result.onSuccess { prepared ->
+                                try {
+                                    context.startActivity(ShareCoordinator.buildShareIntent(context, prepared))
+                                } catch (_: Exception) {
+                                    viewModel.postStatusMessage("No app available to share document")
+                                }
+                            }.onFailure { err ->
+                                viewModel.postStatusMessage(err.localizedMessage ?: "Failed to share encrypted PDF.")
+                            }
+                        }
+                    }
+                    ProtectedSaveShareAction.SAVE_AS_NEW_PROTECTED -> {
+                        showReaderPasswordDialog = true
+                    }
+                    ProtectedSaveShareAction.SAVE_KEEP_EXISTING_PROTECTION -> {
+                        viewModel.postStatusMessage("Original encrypted PDF remains protected. Edits will stay separated unless exported.")
+                        showShareSheet = true
+                    }
+                    ProtectedSaveShareAction.EXPORT_UNPROTECTED_COPY -> {
+                        val pwd = viewModel.activeSessionPassword(currentDoc).orEmpty()
+                        if (pwd.isNotEmpty()) {
+                            viewModel.unlockProtectedPdf(
+                                sourceFile = java.io.File(currentDoc!!.filePath),
+                                baseTitle = currentDoc!!.title,
+                                password = pwd
+                            ) { _ -> }
+                        }
+                    }
+                }
             }
         )
     }

@@ -1,7 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <files-path name="files" path="." />
-    <cache-path name="cache" path="." />
-    <external-cache-path name="external_cache" path="." />
-    <external-files-path name="external_files" path="." />
+    <!-- Explicitly scoped app document output directories (excludes private_vault and noBackupFilesDir) -->
+    <files-path name="imported_pdfs" path="imported_pdfs/" />
+    <files-path name="secured_pdfs" path="secured_pdfs/" />
+    <files-path name="converted_pdfs" path="converted_pdfs/" />
+    <files-path name="word_converted_pdfs" path="word_converted_pdfs/" />
+    <files-path name="txt_converted_pdfs" path="txt_converted_pdfs/" />
+    <files-path name="word_exports" path="word_exports/" />
+    <files-path name="txt_exports" path="txt_exports/" />
+    <files-path name="watermarked_pdfs" path="watermarked_pdfs/" />
+    <files-path name="numbered_pdfs" path="numbered_pdfs/" />
+    <files-path name="scanned_pdfs" path="scanned_pdfs/" />
+    <files-path name="scans" path="scans/" />
+    <files-path name="merged_pdfs" path="merged_pdfs/" />
+    <files-path name="organized_pdfs" path="organized_pdfs/" />
+    <files-path name="extracted_pdfs" path="extracted_pdfs/" />
+    <files-path name="split_pdfs" path="split_pdfs/" />
+    <files-path name="edited_metadata" path="edited_metadata/" />
+    <files-path name="compressed_pdfs_files" path="compressed_pdfs/" />
+    <files-path name="redacted_pdfs" path="redacted_pdfs/" />
+    <files-path name="scrubbed_pdfs" path="scrubbed_pdfs/" />
+    <files-path name="restored_pdfs" path="restored_pdfs/" />
+    <files-path name="filled_pdfs" path="filled_pdfs/" />
+    <files-path name="annotated_pdfs" path="annotated_pdfs/" />
+    <files-path name="ocr_exports" path="ocr_exports/" />
+
+    <!-- Explicitly scoped transient share/update cache directories (excludes vault_ephemeral) -->
+    <cache-path name="share_staging" path="share_staging/" />
+    <cache-path name="app_updates" path="app_updates/" />
+    <cache-path name="compressed_pdfs_cache" path="compressed_pdfs/" />
 </paths>

@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Policy
 import androidx.compose.material.icons.filled.Security
@@ -450,6 +451,40 @@ fun CoreSuiteMenuSheet(
                             onDismiss()
                             onOpenToolTab(10)
                             onNavigate(AppScreen.TOOLS)
+                        }
+                    )
+                }
+
+                // 11. Settings -> Security & Privacy -> Protected PDFs
+                item {
+                    CoreSuiteCard(
+                        tag = "security_privacy_settings",
+                        accentColor = Color(0xFF0EA5E9),
+                        icon = { Icon(Icons.Default.Lock, contentDescription = "Protected PDF Security Settings", tint = Color(0xFF0EA5E9), modifier = Modifier.size(24.dp)) },
+                        title = "11. Security & Privacy",
+                        badge = "PROTECTED PDFS",
+                        subtitle = "Biometric quick unlock, auto-lock timer, screenshot protection & temp file cleanup",
+                        actionText = "Open Protected PDF Settings →",
+                        onAction = {
+                            onDismiss()
+                            onNavigate(AppScreen.SECURITY_PRIVACY)
+                        }
+                    )
+                }
+
+                // 12. Feedback & Community Hub
+                item {
+                    CoreSuiteCard(
+                        tag = "feedback_community",
+                        accentColor = AdfElectricCyan,
+                        icon = { Icon(Icons.Default.Forum, contentDescription = "Feedback & Community", tint = AdfElectricCyan, modifier = Modifier.size(24.dp)) },
+                        title = "12. Feedback & Community",
+                        badge = "IDEAS & Q&A",
+                        subtitle = "Suggest upgrades anonymously or talk with other users on GitHub Discussions",
+                        actionText = "Open Feedback & Community →",
+                        onAction = {
+                            onDismiss()
+                            onNavigate(AppScreen.FEEDBACK)
                         }
                     )
                 }

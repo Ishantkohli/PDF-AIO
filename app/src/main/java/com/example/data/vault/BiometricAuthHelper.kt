@@ -45,6 +45,91 @@ object BiometricAuthHelper {
         }
     }
 
+    enum class CryptoAuthError {
+        CANCELED,
+        LOCKOUT,
+        HARDWARE_UNAVAILABLE,
+        NOT_ENROLLED,
+        KEY_INVALIDATED,
+        FAILED
+    }
+
+    private val cryptoAllowedAuthenticators: Int
+        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        } else {
+            // API 24-29: CryptoObject strictly requires BIOMETRIC_STRONG (no device credential fallback).
+            BiometricManager.Authenticators.BIOMETRIC_STRONG
+        }
+
+    fun checkCryptoAvailability(context: Context): AuthAvailability {
+        val manager = BiometricManager.from(context)
+        return when (manager.canAuthenticate(cryptoAllowedAuthenticators)) {
+            BiometricManager.BIOMETRIC_SUCCESS -> AuthAvailability.READY
+            BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> AuthAvailability.NO_SECURITY_CONFIGURED
+            else -> AuthAvailability.HARDWARE_UNAVAILABLE
+        }
+    }
+
+    /**
+     * Authenticates a user for a hardware-bound [BiometricPrompt.CryptoObject].
+     * Never silently downgrades security: on API 24–29 it uses strictly BIOMETRIC_STRONG
+     * with a negative button fallback to manual password entry.
+     */
+    fun authenticateWithCryptoObject(
+        activity: FragmentActivity,
+        cryptoObject: BiometricPrompt.CryptoObject,
+        title: String,
+        subtitle: String,
+        negativeButtonText: String = "Use password",
+        onSuccess: (BiometricPrompt.CryptoObject?) -> Unit,
+        onError: (CryptoAuthError, String) -> Unit
+    ) {
+        val executor = ContextCompat.getMainExecutor(activity)
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                super.onAuthenticationSucceeded(result)
+                onSuccess(result.cryptoObject)
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                super.onAuthenticationError(errorCode, errString)
+                val mapped = when (errorCode) {
+                    BiometricPrompt.ERROR_USER_CANCELED,
+                    BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                    BiometricPrompt.ERROR_CANCELED -> CryptoAuthError.CANCELED
+                    BiometricPrompt.ERROR_LOCKOUT,
+                    BiometricPrompt.ERROR_LOCKOUT_PERMANENT -> CryptoAuthError.LOCKOUT
+                    BiometricPrompt.ERROR_NO_BIOMETRICS,
+                    BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL -> CryptoAuthError.NOT_ENROLLED
+                    BiometricPrompt.ERROR_HW_NOT_PRESENT,
+                    BiometricPrompt.ERROR_HW_UNAVAILABLE -> CryptoAuthError.HARDWARE_UNAVAILABLE
+                    else -> CryptoAuthError.FAILED
+                }
+                onError(mapped, errString.toString())
+            }
+        }
+
+        val prompt = BiometricPrompt(activity, executor, callback)
+        val builder = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setConfirmationRequired(true)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setAllowedAuthenticators(cryptoAllowedAuthenticators)
+        } else {
+            builder.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            builder.setNegativeButtonText(negativeButtonText)
+        }
+
+        try {
+            prompt.authenticate(builder.build(), cryptoObject)
+        } catch (e: Exception) {
+            onError(CryptoAuthError.FAILED, "Biometric authentication could not be started.")
+        }
+    }
+
     @Suppress("DEPRECATION")
     fun authenticate(
         activity: FragmentActivity,

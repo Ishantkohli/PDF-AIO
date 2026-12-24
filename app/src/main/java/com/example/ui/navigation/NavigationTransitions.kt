@@ -42,7 +42,8 @@ object NavigationTransitions {
         AppScreen.TOOLS,
         AppScreen.PAGE_MANAGER,
         AppScreen.PDF_DIFF,
-        AppScreen.PRIVATE_VAULT
+        AppScreen.PRIVATE_VAULT,
+        AppScreen.SECURITY_PRIVACY
     )
 
     /**

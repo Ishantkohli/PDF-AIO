@@ -259,7 +259,8 @@ fun PdfToImagesTab(
                                             doc.title,
                                             fallback = "document"
                                         )
-                                        val zip = File(context.cacheDir, "${safeZipBase}_images.zip")
+                                        val stagingDir = File(context.cacheDir, "share_staging").apply { if (!exists()) mkdirs() }
+                                        val zip = File(stagingDir, "${safeZipBase}_images.zip")
                                         DocumentConverterEngine.createZipFromFiles(files, zip)
                                         zipFileForShare = zip
                                     }

@@ -2,12 +2,12 @@
 
 **Effective date:** 15 November 2026  
 **Last updated:** 15 November 2026  
-**Application:** PDF (AIO) (`com.aistudio.acrobatreader.hptwqz`, v5.3.0)  
+**Application:** PDF (AIO) (`com.aistudio.acrobatreader.hptwqz`, v5.5.0)  
 **Developer:** Ishant Kohli  
 **Website:** https://ishantkohli.github.io/Web  
 **Contact:** ishantkohlikohli@gmail.com
 
-This document strictly distinguishes **bundled offline libraries**, **GitHub Releases updater**, **user-submitted feedback forwarding**, and **external links** inside **PDF (AIO)**.
+This document strictly distinguishes **bundled offline libraries**, **optional update push notifications**, **GitHub Releases updater**, **user-submitted feedback forwarding**, and **external links** inside **PDF (AIO)**.
 
 ---
 
@@ -16,8 +16,9 @@ This document strictly distinguishes **bundled offline libraries**, **GitHub Rel
 PDF (AIO) links these libraries locally inside the APK for offline execution:
 
 - **Apache PDFBox-Android (Apache-2.0):** On-device PDF parsing, text layout extraction, splitting, redaction scrubbing, metadata updates, and AES-256 encryption.
-- **Android Jetpack (Compose, Material 3, Room SQLite, CameraX, Core KTX) & Coil:** Local UI, camera document capture pipeline, image rendering, and local SQLite persistence (`pdf_aio.db`).
-- **No AI / No ML / No Analytics:** Zero Firebase, Supabase, Google Analytics, Crashlytics, ad SDKs, or cloud OCR endpoints are present.
+- **Android Jetpack (Compose, Material 3, Room SQLite, CameraX, Biometric, Core KTX) & Coil:** Local UI, camera document capture pipeline, biometric authentication prompts, image rendering, and local SQLite persistence (`pdf_aio.db`).
+- **Google ML Kit Text Recognition (Offline Bundled Models):** On-device OCR (`mlkit-text-recognition*`) for scanned documents with zero document uploads.
+- **Firebase Cloud Messaging (`firebase-messaging`):** Used exclusively to receive optional app-release update alert broadcasts (`UpdateFcmService`, `UpdatePushCoordinator`). No documents, reading activity, or passwords are sent to Firebase. No analytics, Crashlytics, or advertising SDKs are included.
 
 ## 2. GitHub Releases Updater (`UpdateManager` & `UpdateCheckAlarmReceiver`)
 

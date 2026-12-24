@@ -18,11 +18,15 @@ import java.util.concurrent.ConcurrentHashMap
  * Provides double-checked LRU caching, O(1) page dimension cache, zero-extra-bitmap
  * in-place 4K micro-contrast sharpening, dynamic scale capping, and OOM recovery.
  */
-class PdfRendererManager(val file: File) {
+class PdfRendererManager(
+    val file: File,
+    password: String? = null,
+    isLegacyDecryptedFallback: Boolean = false
+) {
 
-    private var fileDescriptor: ParcelFileDescriptor? = null
-    private var pdfRenderer: PdfRenderer? = null
+    private var adapter: PdfRendererAdapter? = null
     val pageCount: Int
+    val renderTier: PdfRendererAdapter.RenderTier
 
     // Detect device memory tier
     private val maxMemoryKb: Int = (Runtime.getRuntime().maxMemory() / 1024).toInt()
@@ -47,16 +51,19 @@ class PdfRendererManager(val file: File) {
         }
 
         try {
-            fileDescriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-            pdfRenderer = PdfRenderer(fileDescriptor!!)
-            pageCount = pdfRenderer?.pageCount ?: 0
+            val opened = PdfRendererAdapter.open(
+                file = file,
+                password = password,
+                isLegacyDecryptedFallback = isLegacyDecryptedFallback
+            )
+            adapter = opened
+            pageCount = opened.pageCount
+            renderTier = opened.tier
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            try { pdfRenderer?.close() } catch (_: Throwable) {}
-            try { fileDescriptor?.close() } catch (_: Throwable) {}
-            pdfRenderer = null
-            fileDescriptor = null
-            Log.e(TAG, "Error opening PDF document", t)
+            try { adapter?.close() } catch (_: Throwable) {}
+            adapter = null
+            Log.e(TAG, "Error opening PDF document: ${t.javaClass.simpleName}")
             throw t
         }
     }
@@ -70,7 +77,7 @@ class PdfRendererManager(val file: File) {
      * 4K Ultra-Clarity in-place contrast sharpening, and OOM fallback.
      */
     suspend fun renderPage(pageIndex: Int, densityDpi: Int = 2, autoSharpen4K: Boolean = false): Bitmap? = withContext(Dispatchers.IO) {
-        if (pdfRenderer == null || pageIndex < 0 || pageIndex >= pageCount) {
+        if (adapter == null || pageIndex < 0 || pageIndex >= pageCount) {
             return@withContext null
         }
 
@@ -85,13 +92,13 @@ class PdfRendererManager(val file: File) {
                 if (!cached.isRecycled) return@withContext cached
             }
 
-            val renderer = pdfRenderer ?: return@withContext null
-            var page: PdfRenderer.Page? = null
+            val activeAdapter = adapter ?: return@withContext null
             try {
-                page = renderer.openPage(pageIndex)
-                val pageWidth = page.width.coerceAtLeast(1)
-                val pageHeight = page.height.coerceAtLeast(1)
-                pageSizeCache.putIfAbsent(pageIndex, pageWidth to pageHeight)
+                val (rawPageW, rawPageH) = pageSizeCache.getOrPut(pageIndex) {
+                    activeAdapter.getPageSize(pageIndex)
+                }
+                val pageWidth = rawPageW.coerceAtLeast(1)
+                val pageHeight = rawPageH.coerceAtLeast(1)
 
                 // Cap maximum rendering dimension according to device capabilities & 4K request
                 val maxDimension = when {
@@ -127,19 +134,15 @@ class PdfRendererManager(val file: File) {
                 }
 
                 bitmap.eraseColor(Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                activeAdapter.renderPage(pageIndex, bitmap)
                 if (autoSharpen4K && bitmap.config == Bitmap.Config.ARGB_8888 && bitmap.isMutable) {
                     applyInPlaceContrastLut(bitmap)
                 }
                 memoryCache.put(cacheKey, bitmap)
                 return@withContext bitmap
             } catch (t: Throwable) {
-                Log.e(TAG, "Render failed for page $pageIndex", t)
+                Log.e(TAG, "Render failed for page $pageIndex: ${t.javaClass.simpleName}")
                 return@withContext null
-            } finally {
-                try {
-                    page?.close()
-                } catch (_: Exception) {}
             }
         }
     }
@@ -191,20 +194,15 @@ class PdfRendererManager(val file: File) {
             return DEFAULT_A4_SIZE
         }
         pageSizeCache[pageIndex]?.let { return it }
-        if (pdfRenderer == null) return DEFAULT_A4_SIZE
+        val activeAdapter = adapter ?: return DEFAULT_A4_SIZE
         synchronized(this) {
             pageSizeCache[pageIndex]?.let { return it }
-            val renderer = pdfRenderer ?: return DEFAULT_A4_SIZE
-            var page: PdfRenderer.Page? = null
             return try {
-                page = renderer.openPage(pageIndex)
-                val size = page.width.coerceAtLeast(1) to page.height.coerceAtLeast(1)
+                val size = activeAdapter.getPageSize(pageIndex)
                 pageSizeCache[pageIndex] = size
                 size
             } catch (_: Exception) {
                 DEFAULT_A4_SIZE
-            } finally {
-                try { page?.close() } catch (_: Exception) {}
             }
         }
     }
@@ -216,12 +214,8 @@ class PdfRendererManager(val file: File) {
     fun close() {
         synchronized(this) {
             try {
-                pdfRenderer?.close()
-                pdfRenderer = null
-            } catch (_: Exception) {}
-            try {
-                fileDescriptor?.close()
-                fileDescriptor = null
+                adapter?.close()
+                adapter = null
             } catch (_: Exception) {}
             pageSizeCache.clear()
             memoryCache.evictAll()

@@ -2,7 +2,7 @@
 
 **Effective date:** 15 November 2026  
 **Last updated:** 15 November 2026  
-**Application:** PDF (AIO) (`com.aistudio.acrobatreader.hptwqz`, v5.3.0)  
+**Application:** PDF (AIO) (`com.aistudio.acrobatreader.hptwqz`, v5.5.0)  
 **Operator:** Ishant Kohli (`[TODO: Confirm whether operated solely as an individual developer or through a registered business entity]`)  
 **Website:** https://ishantkohli.github.io/Web  
 **Privacy & Support Contact:** ishantkohlikohli@gmail.com  
@@ -18,9 +18,9 @@ This Privacy Policy applies to the **PDF (AIO)** Android application (formerly r
 
 PDF (AIO) is engineered so **every document tool runs strictly on your Android device**:
 
-- **Zero AI / ML:** No cloud AI APIs, no third-party LLM integrations, and no offline machine-learning models are included or called.
-- **Zero Cloud Document Processing:** Viewing, text selection, redaction, password protection, splitting, merging, Diff comparison, scanning, edge cropping, and Word/TXT/Image conversions execute completely on your device without uploading document contents.
-- **Zero Telemetry & Analytics:** No analytics SDKs, crash-reporting SDKs, advertising identifiers, Firebase/Supabase backends, or behavioral tracking libraries are present.
+- **Zero Cloud AI / No Cloud Document Processing:** Viewing, text selection, OCR, redaction, password protection, splitting, merging, Diff comparison, scanning, edge cropping, and Word/TXT/Image conversions execute completely on your device without uploading document contents.
+- **Bundled Optional Components:** On-device OCR uses bundled **Google ML Kit text-recognition** models strictly offline. Release push notifications use **Firebase Cloud Messaging (`firebase-messaging`)** solely for app update alerts; no documents or reading history are sent to Firebase.
+- **Zero Analytics & Ads:** No analytics SDKs, crash-reporting SDKs, advertising identifiers, or behavioral tracking libraries are present.
 
 ## 3. Information Processed and Stored On-Device
 
@@ -29,13 +29,14 @@ All document content remains on your device under your control:
 - **Documents & Exports:** PDF, TXT, DOCX, DOC, and image files you open, scan, compare, redact, or convert remain in your selected device folders (Internal Storage or External Storage / SD card), Storage Access Framework (SAF) URIs, or private app storage (`filesDir`).
 - **Local Library & Annotations Database (`pdf_aio.db`, schema v2):** Document titles, local paths/URIs, page counts, last-opened timestamps, pinned/favorite flags, bookmarks, annotations, and vector signatures are stored locally using **Android Room SQLite**.
   - **Honest Storage Disclosure:** The Room SQLite database (`pdf_aio.db`) is stored inside Android's private per-app sandbox and protected by Android OS filesystem isolation, **not** database-level SQLCipher encryption.
-- **AES-256 Encrypted PDFs:** When you explicitly encrypt a PDF using PDF Security Tools, the exported PDF file itself is protected with standard AES-256 PDF encryption (passwords are never transmitted off-device and are not stored in plaintext in the database).
+- **AES-256 Encrypted PDFs & Optional Biometric Quick Unlock:** Password-protected PDFs remain encrypted in place and are never uploaded or altered when unlocked for reading. Optional per-document biometric quick unlock (disabled by default) stores only an AES-256-GCM encrypted copy under an authentication-bound Android Keystore key (`pdf_aio_protected_unlock_bio_v1`) and never stores plaintext passwords.
 
 ## 4. Caches, Staging Files, and Sanitized Logs
 
 - **Rendering & Share Staging Cache:** Temporary share/export copies under `cacheDir/share_staging/` are created locally when preparing exports/shares. Expired staging artifacts older than **2 hours** are automatically cleaned up on initialization and share prep.
+- **Protected Session Temp Files (Legacy Fallback Only):** On Android versions without native password-enabled `PdfRenderer` (or non-seekable streams), temporary decrypted reading-session files are stored strictly inside `noBackupFilesDir/protected_session/` (outside all `FileProvider` roots and excluded from Android backups). They are overwritten and deleted on lock, close, or app startup on a best-effort basis; modern flash storage cannot guarantee physical erasure of deleted blocks.
 - **Update APK Cache:** If you download a release APK via the GitHub Releases updater, it is temporarily saved in `cacheDir/app_updates/` and cleaned automatically after installation completes (`UpdateCleanReceiver`).
-- **Diagnostic Logs:** Runtime Android logs avoid recording private document filenames, directory paths, URIs, or extracted text contents. No logs are uploaded automatically.
+- **Diagnostic Logs:** Runtime Android logs avoid recording private document filenames, directory paths, URIs, passwords, or extracted text contents. No logs are uploaded automatically.
 
 ## 5. Feedback Form & Local Draft Storage
 

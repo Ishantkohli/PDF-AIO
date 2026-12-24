@@ -38,12 +38,12 @@ data class LegalPolicyDocument(
 
 /**
  * Single source of truth for the In-App Legal & Privacy Center.
- * Synchronized factually with PDF (AIO) v5.4.0 (versionCode 540) source code and /ADF-AIO-Policies/.
+ * Synchronized factually with PDF (AIO) v5.5.0 (versionCode 550) source code and /ADF-AIO-Policies/.
  */
 object LegalPoliciesRepository {
     const val APP_NAME = "PDF (AIO)"
     const val APP_ID = "com.aistudio.acrobatreader.hptwqz"
-    const val APP_VERSION = "5.4.0"
+    const val APP_VERSION = "5.5.0"
     const val DEVELOPER_NAME = "Ishant Kohli"
     const val DEVELOPER_EMAIL = "ishantkohlikohli@gmail.com"
     const val DEVELOPER_WEBSITE = "https://ishantkohli.github.io/Web"
@@ -68,16 +68,16 @@ object LegalPoliciesRepository {
                         "Applies to PDF (AIO) ($APP_ID, v$APP_VERSION; formerly referenced as ADF AIO in earlier documentation), developed by $DEVELOPER_NAME. Contact: $DEVELOPER_EMAIL. Website: $DEVELOPER_WEBSITE. Pending legal confirmation: clarify whether operated solely as an individual developer or through a registered business entity prior to commercial store distribution."
                     ),
                     PolicySection(
-                        "2. Core 100% Local Document Processing",
-                        "PDF (AIO) executes all document reading, text selection, scanning, cropping, redaction, AES-256 encryption, splitting, merging, diff comparison, and Word/TXT/Image conversions strictly on your device. Zero AI APIs, zero machine-learning models, zero cloud OCR, zero analytics SDKs, zero advertising IDs, and zero Firebase/Supabase backends are included."
+                        "2. Local Document Processing & Bundled Components",
+                        "PDF (AIO) executes all document reading, text selection, scanning, cropping, redaction, AES-256 encryption, splitting, merging, diff comparison, and Word/TXT/Image conversions strictly on your device without uploading documents to cloud servers. Zero cloud AI APIs, zero analytics SDKs, zero advertising IDs, and zero cloud document storage backends are used. Optional release push notifications use Firebase Cloud Messaging (firebase-messaging) solely for app update alerts, and on-device OCR uses bundled Google ML Kit text-recognition models strictly offline."
                     ),
                     PolicySection(
-                        "3. On-Device Data & Honest Storage Disclosure",
-                        "PDF, TXT, DOCX, DOC, and scanned image files stay in your selected folders, Storage Access Framework (SAF) URIs, or private app filesDir. Library metadata, bookmarks, annotations, and vector signatures are stored locally in Android Room SQLite (pdf_aio.db, schema v2). Honest Disclosure: Room SQLite uses standard unencrypted SQLite protected by Android OS per-app filesystem isolation, NOT database-level SQLCipher encryption. Password-protected PDF exports use AES-256 PDF encryption, and passwords are not stored in plaintext in the database."
+                        "3. On-Device Data, Biometric Unlock & Honest Storage Disclosure",
+                        "PDF, TXT, DOCX, DOC, and scanned image files stay in your selected folders, Storage Access Framework (SAF) URIs, or private app filesDir. Library metadata, bookmarks, annotations, and vector signatures are stored locally in Android Room SQLite (pdf_aio.db, schema v2). Honest Disclosure: Room SQLite uses standard unencrypted SQLite protected by Android OS per-app filesystem isolation, NOT database-level SQLCipher encryption. Password-protected PDFs remain encrypted in place; optional per-document biometric quick unlock stores only an AES-256-GCM encrypted copy under an authentication-bound Android Keystore key (pdf_aio_protected_unlock_bio_v1) and never stores plaintext passwords."
                     ),
                     PolicySection(
-                        "4. Caches, Share Staging & Sanitized Logs",
-                        "Temporary share/export copies in cacheDir/share_staging/ expire automatically after 2 hours and are cleaned up on app initialization. Downloaded release APKs in cacheDir/app_updates/ are deleted after installation completes (UpdateCleanReceiver). Runtime logs avoid recording private document titles, file paths, URIs, or extracted text."
+                        "4. Caches, Session Files & Sanitized Logs",
+                        "Temporary share/export copies in cacheDir/share_staging/ expire automatically after 2 hours and are cleaned up on app initialization. On Android versions without native password-enabled PdfRenderer, temporary decrypted reading-session files are kept strictly inside isolated noBackupFilesDir/protected_session/ (excluded from FileProvider and backups) and overwritten/deleted on lock, close, or startup on a best-effort basis; modern flash storage cannot guarantee physical erasure of deleted blocks. Downloaded release APKs in cacheDir/app_updates/ are deleted after installation completes (UpdateCleanReceiver). Runtime logs avoid recording private document titles, file paths, URIs, passwords, or extracted text."
                     ),
                     PolicySection(
                         "5. Feedback Form & Local Drafts",
@@ -265,11 +265,11 @@ object LegalPoliciesRepository {
                 sections = listOf(
                     PolicySection(
                         "1. Implemented Controls",
-                        "Offline local document processing, usesCleartextTraffic=false, HTTPS-only update downloads and redirects, scoped FileProvider URIs with ClipData, AES-256 PDF password encryption, content-stream/raster redaction verification (PdfRedactionEngine.verifySanitizedPdf), allowBackup=false, and sanitized diagnostic logs."
+                        "Offline local document processing, usesCleartextTraffic=false, HTTPS-only update downloads and redirects, scoped FileProvider directory URIs with ClipData, AES-256 PDF password encryption, native password-enabled PdfRenderer (API 35+ / Ext S>=13) with isolated noBackupFilesDir/protected_session/ fallback, optional auth-bound Android Keystore AES-256-GCM biometric quick unlock, dynamic FLAG_SECURE protection (cannot block external cameras or modified OS capture), content-stream/raster redaction verification (PdfRedactionEngine.verifySanitizedPdf), allowBackup=false, and sanitized diagnostic logs."
                     ),
                     PolicySection(
                         "2. Honest Boundary & Responsible Reporting",
-                        "Room SQLite metadata (pdf_aio.db) uses Android OS sandbox isolation without SQLCipher DB encryption, and sensitive redacted files should also be visually checked in an external viewer. Report vulnerabilities responsibly to $DEVELOPER_EMAIL with subject [Security Report] PDF (AIO) v$APP_VERSION without attaching confidential third-party files."
+                        "Room SQLite metadata (pdf_aio.db) uses Android OS sandbox isolation without SQLCipher DB encryption. Best-effort overwrite/delete on temporary session files cannot guarantee physical erasure on flash storage. Sensitive redacted files should also be visually checked in an external viewer. Report vulnerabilities responsibly to $DEVELOPER_EMAIL with subject [Security Report] PDF (AIO) v$APP_VERSION without attaching confidential third-party files."
                     )
                 )
             ),
@@ -289,7 +289,7 @@ object LegalPoliciesRepository {
                     ),
                     PolicySection(
                         "2. Accuracy & Interoperability Disclaimer",
-                        "Verify converted DOCX/TXT outputs, Myers diff reports, and redactions before legal, medical, or regulatory reliance. Image-only scanned PDFs intentionally contain no text layer because PDF (AIO) runs zero cloud OCR or hidden AI/ML models."
+                        "Verify converted DOCX/TXT outputs, Myers diff reports, and redactions before legal, medical, or regulatory reliance. On-device OCR uses bundled ML Kit text-recognition models offline with zero cloud document uploads."
                     )
                 )
             )

@@ -61,6 +61,15 @@ import com.example.update.UpdateCheckAlarmReceiver
 import com.example.update.UpdateOverlayHost
 import com.example.update.UpdatePushCoordinator
 import com.example.update.UpdateViewModel
+import android.view.WindowManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.background
+import androidx.compose.material.icons.filled.Lock
+import com.example.data.security.ProtectedPdfKeystoreStore
+import com.example.data.security.ProtectedPdfPreferences
+import com.example.data.security.ProtectedSessionManager
+import com.example.data.vault.BiometricAuthHelper
+import com.example.ui.components.UnlockPdfPasswordDialog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -158,13 +167,41 @@ class MainActivity : FragmentActivity() {
                                 updateViewModel.checkForUpdates(context, manual = false)
                             }
 
-                            // Foreground resume fallback update check + Private Vault auto-lock timer
+                            val pendingUnlock by viewModel.pendingUnlockRequest.collectAsStateWithLifecycle()
+                            val activeProtectedSession by viewModel.activeProtectedSession.collectAsStateWithLifecycle()
+                            val securityPrefs by ProtectedPdfPreferences.state.collectAsStateWithLifecycle()
+
+                            LaunchedEffect(Unit) {
+                                ProtectedPdfPreferences.ensureLoaded(context)
+                            }
+                            DisposableEffect(viewModel) {
+                                ProtectedSessionManager.setOnAutoLockedListener { _, _ ->
+                                    viewModel.lockActiveProtectedDocument("Protected PDF locked.")
+                                }
+                                onDispose {
+                                    ProtectedSessionManager.setOnAutoLockedListener(null)
+                                }
+                            }
+
+                            // Dynamic FLAG_SECURE while protected PDFs, unlock prompts, or Vault are visible
+                            val shouldProtectScreen = securityPrefs.screenshotProtectionEnabled &&
+                                (pendingUnlock != null || activeProtectedSession != null || currentScreen == AppScreen.PRIVATE_VAULT)
+                            LaunchedEffect(shouldProtectScreen) {
+                                val act = this@MainActivity
+                                if (shouldProtectScreen) {
+                                    act.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                                } else {
+                                    act.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                                }
+                            }
+
+                            // Foreground resume fallback update check + Vault & Protected PDF auto-lock timer
                             DisposableEffect(lifecycleOwner) {
                                 val observer = LifecycleEventObserver { _, event ->
                                     when (event) {
                                         Lifecycle.Event.ON_START -> viewModel.onAppForegrounded()
                                         Lifecycle.Event.ON_RESUME -> updateViewModel.checkForegroundFallback(context)
-                                        Lifecycle.Event.ON_STOP -> viewModel.onAppBackgrounded()
+                                        Lifecycle.Event.ON_STOP -> viewModel.onAppBackgrounded(this@MainActivity.isChangingConfigurations)
                                         else -> {}
                                     }
                                 }
@@ -419,6 +456,142 @@ class MainActivity : FragmentActivity() {
                                                     viewModel = viewModel,
                                                     onBack = { viewModel.navigateTo(AppScreen.HOME) }
                                                 )
+                                                AppScreen.SECURITY_PRIVACY -> SecurityPrivacySettingsScreen(
+                                                    onBack = { viewModel.navigateTo(AppScreen.HOME) },
+                                                    onLockAllActive = { viewModel.lockActiveProtectedDocument() },
+                                                    onNotify = { msg -> viewModel.postStatusMessage(msg) }
+                                                )
+                                            }
+                                        }
+
+                                        // Global Password-Protected PDF Unlock Dialog (before Reader opens)
+                                        pendingUnlock?.let { req ->
+                                            val bioReady = remember(context, securityPrefs.biometricMasterEnabled) {
+                                                securityPrefs.biometricMasterEnabled &&
+                                                    BiometricAuthHelper.checkCryptoAvailability(context) == BiometricAuthHelper.AuthAvailability.READY
+                                            }
+                                            UnlockPdfPasswordDialog(
+                                                fileName = req.fileName,
+                                                isVerifying = req.isVerifying,
+                                                errorMessage = req.errorMessage,
+                                                hasSavedBiometricCredential = req.hasSavedBiometricCredential,
+                                                canEnrollBiometric = bioReady,
+                                                biometricAvailableForUnlock = bioReady,
+                                                onClearError = { viewModel.clearPendingUnlockError() },
+                                                onSubmitPassword = { exactPassword, enrollBiometric ->
+                                                    viewModel.verifyAndUnlockPending(exactPassword) { docKeyHash, label, verifiedPwd ->
+                                                        if (enrollBiometric && bioReady) {
+                                                            val cipherRes = ProtectedPdfKeystoreStore.createEncryptCipher(context)
+                                                            cipherRes.onSuccess { cipher ->
+                                                                ProtectedSessionManager.suspendAutoLockForPrompt()
+                                                                BiometricAuthHelper.authenticateWithCryptoObject(
+                                                                    activity = this@MainActivity,
+                                                                    cryptoObject = BiometricPrompt.CryptoObject(cipher),
+                                                                    title = "Enable Quick Unlock",
+                                                                    subtitle = "Save encrypted unlock for $label",
+                                                                    onSuccess = { crypto ->
+                                                                        ProtectedSessionManager.resumeAutoLockAfterPrompt()
+                                                                        val authCipher = crypto?.cipher
+                                                                        if (authCipher != null) {
+                                                                            val saved = ProtectedPdfKeystoreStore.saveCredential(
+                                                                                context = context,
+                                                                                docKeyHash = docKeyHash,
+                                                                                displayLabel = label,
+                                                                                exactPassword = verifiedPwd,
+                                                                                authenticatedCipher = authCipher
+                                                                            )
+                                                                            if (saved.isSuccess) {
+                                                                                viewModel.postStatusMessage("Biometric quick unlock enabled for $label.")
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                    onError = { _, _ ->
+                                                                        ProtectedSessionManager.resumeAutoLockAfterPrompt()
+                                                                    }
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                onUnlockWithBiometrics = {
+                                                    val cipherRes = ProtectedPdfKeystoreStore.createDecryptCipher(context, req.docKeyHash)
+                                                    cipherRes.onFailure { err ->
+                                                        val msg = if (err is android.security.keystore.KeyPermanentlyInvalidatedException) {
+                                                            com.example.data.pdf.PdfSecurityEngine.PdfUnlockError.KeystoreInvalidated.userMessage
+                                                        } else {
+                                                            "Saved biometric unlock unavailable. Enter the password manually."
+                                                        }
+                                                        viewModel.setPendingUnlockError(msg)
+                                                    }.onSuccess { cipher ->
+                                                        ProtectedSessionManager.suspendAutoLockForPrompt()
+                                                        BiometricAuthHelper.authenticateWithCryptoObject(
+                                                            activity = this@MainActivity,
+                                                            cryptoObject = BiometricPrompt.CryptoObject(cipher),
+                                                            title = "Unlock ${req.fileName}",
+                                                            subtitle = "Verify to open this protected PDF",
+                                                            onSuccess = { crypto ->
+                                                                ProtectedSessionManager.resumeAutoLockAfterPrompt()
+                                                                val authCipher = crypto?.cipher
+                                                                if (authCipher == null) {
+                                                                    viewModel.setPendingUnlockError("Biometric unlock failed. Enter password manually.")
+                                                                    return@authenticateWithCryptoObject
+                                                                }
+                                                                val dec = ProtectedPdfKeystoreStore.decryptCredential(
+                                                                    context = context,
+                                                                    docKeyHash = req.docKeyHash,
+                                                                    authenticatedCipher = authCipher
+                                                                )
+                                                                dec.onSuccess { plainPwd ->
+                                                                    viewModel.unlockPendingWithBiometricPassword(plainPwd)
+                                                                }.onFailure {
+                                                                    viewModel.setPendingUnlockError("Could not retrieve saved unlock. Enter password manually.")
+                                                                }
+                                                            },
+                                                            onError = { errorKind, _ ->
+                                                                ProtectedSessionManager.resumeAutoLockAfterPrompt()
+                                                                val msg = when (errorKind) {
+                                                                    BiometricAuthHelper.CryptoAuthError.CANCELED ->
+                                                                        com.example.data.pdf.PdfSecurityEngine.PdfUnlockError.BiometricCanceled.userMessage
+                                                                    BiometricAuthHelper.CryptoAuthError.LOCKOUT ->
+                                                                        com.example.data.pdf.PdfSecurityEngine.PdfUnlockError.BiometricLockout.userMessage
+                                                                    else -> "Biometric authentication unavailable. Enter password manually."
+                                                                }
+                                                                // Never delete saved credential on temporary error!
+                                                                viewModel.setPendingUnlockError(msg)
+                                                            }
+                                                        )
+                                                    }
+                                                },
+                                                onForgetSavedCredential = { viewModel.forgetSavedCredentialForPending() },
+                                                onDismiss = { viewModel.dismissPendingUnlock() }
+                                            )
+                                        }
+
+                                        // Opaque Privacy Curtain concealing protected PDFs in Recent Apps / background
+                                        if (securityPrefs.hideRecentsPreviewEnabled && activeProtectedSession?.isConcealed == true) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .background(MaterialTheme.colorScheme.background)
+                                                    .testTag("protected_privacy_curtain"),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Column(
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Lock,
+                                                        contentDescription = "Protected document concealed",
+                                                        tint = Color(0xFF10B981),
+                                                        modifier = Modifier.size(48.dp)
+                                                    )
+                                                    Text(
+                                                        text = "Protected PDF Hidden",
+                                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                                        color = MaterialTheme.colorScheme.onBackground
+                                                    )
+                                                }
                                             }
                                         }
 

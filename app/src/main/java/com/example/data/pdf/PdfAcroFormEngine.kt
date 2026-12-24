@@ -61,7 +61,8 @@ object PdfAcroFormEngine {
 
     suspend fun inspectAcroForm(
         context: Context,
-        pdfFile: File
+        pdfFile: File,
+        password: String = ""
     ): AcroFormDocumentState = withContext(Dispatchers.IO) {
         if (!pdfFile.exists() || pdfFile.length() == 0L) {
             return@withContext AcroFormDocumentState()
@@ -69,10 +70,10 @@ object PdfAcroFormEngine {
         PdfBoxInitializer.ensureInitialized(context)
 
         try {
-            PDDocument.load(pdfFile).use { doc ->
-                if (doc.isEncrypted) {
+            PDDocument.load(pdfFile, password).use { doc ->
+                if (doc.isEncrypted && doc.currentAccessPermission?.canFillInForm() == false) {
                     return@withContext AcroFormDocumentState(
-                        errorNotice = "PDF is encrypted; unlock it before editing form fields."
+                        errorNotice = "Form filling is restricted by this PDF's permissions."
                     )
                 }
                 val acroForm = doc.documentCatalog?.acroForm ?: return@withContext AcroFormDocumentState()
@@ -142,15 +143,16 @@ object PdfAcroFormEngine {
         sourceFile: File,
         outputFile: File,
         fieldValues: Map<String, String>,
-        flatten: Boolean = false
+        flatten: Boolean = false,
+        password: String = ""
     ): Boolean = withContext(Dispatchers.IO) {
         if (!sourceFile.exists() || sourceFile.length() == 0L) return@withContext false
         PdfBoxInitializer.ensureInitialized(context)
 
         val tempFile = File(outputFile.parentFile ?: context.cacheDir, ".form_save_${System.currentTimeMillis()}.pdf")
         try {
-            PDDocument.load(sourceFile).use { doc ->
-                if (doc.isEncrypted) return@withContext false
+            PDDocument.load(sourceFile, password).use { doc ->
+                if (doc.isEncrypted && doc.currentAccessPermission?.canFillInForm() == false) return@withContext false
                 val acroForm = doc.documentCatalog?.acroForm ?: return@withContext false
                 if (runCatching { acroForm.hasXFA() }.getOrDefault(false)) {
                     return@withContext false
@@ -181,15 +183,16 @@ object PdfAcroFormEngine {
     suspend fun resetAcroFormValues(
         context: Context,
         sourceFile: File,
-        outputFile: File
+        outputFile: File,
+        password: String = ""
     ): Boolean = withContext(Dispatchers.IO) {
         if (!sourceFile.exists() || sourceFile.length() == 0L) return@withContext false
         PdfBoxInitializer.ensureInitialized(context)
 
         val tempFile = File(outputFile.parentFile ?: context.cacheDir, ".form_reset_${System.currentTimeMillis()}.pdf")
         try {
-            PDDocument.load(sourceFile).use { doc ->
-                if (doc.isEncrypted) return@withContext false
+            PDDocument.load(sourceFile, password).use { doc ->
+                if (doc.isEncrypted && doc.currentAccessPermission?.canFillInForm() == false) return@withContext false
                 val acroForm = doc.documentCatalog?.acroForm ?: return@withContext false
                 if (runCatching { acroForm.hasXFA() }.getOrDefault(false)) {
                     return@withContext false

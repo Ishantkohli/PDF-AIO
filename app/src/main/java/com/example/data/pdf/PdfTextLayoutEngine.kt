@@ -42,7 +42,8 @@ object PdfTextLayoutEngine {
     fun extractPageLayout(
         context: Context,
         pdfFile: File,
-        pageIndex: Int
+        pageIndex: Int,
+        password: String = ""
     ): PageTextLayout {
         if (!pdfFile.exists() || pdfFile.length() == 0L) {
             return PageTextLayout(
@@ -58,7 +59,7 @@ object PdfTextLayoutEngine {
         PdfBoxInitializer.ensureInitialized(context)
 
         return try {
-            PDDocument.load(pdfFile).use { document ->
+            PDDocument.load(pdfFile, password).use { document ->
                 if (pageIndex < 0 || pageIndex >= document.numberOfPages) {
                     return@use PageTextLayout(
                         pageIndex = pageIndex,
@@ -70,11 +71,11 @@ object PdfTextLayoutEngine {
                     )
                 }
 
-                if (document.isEncrypted) {
+                if (document.isEncrypted && document.currentAccessPermission?.canExtractContent() == false) {
                     return@use PageTextLayout(
                         pageIndex = pageIndex,
                         isSelectable = false,
-                        unavailableReason = "Encrypted PDF: unlock document to select text.",
+                        unavailableReason = "Copying text is restricted by this PDF's permissions.",
                         fullText = "",
                         glyphs = emptyList(),
                         wordRanges = emptyMap()
